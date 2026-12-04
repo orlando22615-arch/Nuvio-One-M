@@ -929,6 +929,20 @@ internal fun MainAppContent(
                         AppDeepLinkRepository.markConsumed(deepLink)
                     }
 
+                    is AppDeepLink.LiveTv -> {
+                        InAppLogger.info("App/DeepLink", "livetv")
+                        appGateController?.appReady?.first { it }
+                        activateTab(AppScreenTab.LiveTv)
+                        val request = runCatching {
+                            com.nuvio.app.features.livetv.LiveTvHost.resolveLink?.invoke(deepLink.url)
+                        }.getOrNull()
+                        if (request != null) {
+                            com.nuvio.app.features.livetv.LiveTvHost.playFromBrowse?.invoke(request)
+                        }
+                        InAppLogger.info("App/DeepLink", "livetv consumed found=${request != null}")
+                        AppDeepLinkRepository.markConsumed(deepLink)
+                    }
+
                     is AppDeepLink.Party -> {
                         appGateController?.appReady?.first { it }
                         navController.navigate(PartyRoute(code = deepLink.code, title = watchPartyTitle)) {

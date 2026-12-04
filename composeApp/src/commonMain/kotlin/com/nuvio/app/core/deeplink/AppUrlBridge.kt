@@ -26,6 +26,11 @@ internal sealed interface AppDeepLink {
     data class Party(
         val code: String,
     ) : AppDeepLink
+
+    /** nuvio://livetv/channel?... : open a Live TV channel (or replay a programme). */
+    data class LiveTv(
+        val url: String,
+    ) : AppDeepLink
 }
 
 internal object AppDeepLinkRepository {
@@ -101,6 +106,8 @@ internal fun parseAppDeepLink(url: String): AppDeepLink? {
         "imdb", "tmdb" -> parseProviderMetaDeepLink(host, pathSegments, parsedUrl)
 
         "downloads" -> AppDeepLink.Downloads
+
+        "livetv" -> AppDeepLink.LiveTv(url)
 
         "party" -> partyDeepLink(pathSegments.firstOrNull() ?: firstParameter(parsedUrl, "code"))
 

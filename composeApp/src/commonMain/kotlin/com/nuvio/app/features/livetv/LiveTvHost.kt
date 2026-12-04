@@ -85,6 +85,12 @@ object LiveTvHost {
     /** Your On Demand providers' copies of a movie or episode, for Nuvio's stream list. Set on Android. */
     var onDemandStreams: (suspend (type: String, tmdbId: String?, title: String, year: Int?, season: Int?, episode: Int?) -> List<OnDemandStream>)? = null
 
+    /**
+     * What a nuvio://livetv/channel link (from another app) asks to play: the channel, or a programme
+     * from its archive. Null when no channel matches. Set on Android.
+     */
+    var resolveLink: (suspend (url: String) -> LiveTvPlayRequest?)? = null
+
     /** Opens a channel or movie from Search or Home (pushes the player). Set by the app shell. */
     var playFromBrowse: ((LiveTvPlayRequest) -> Unit)? = null
 
