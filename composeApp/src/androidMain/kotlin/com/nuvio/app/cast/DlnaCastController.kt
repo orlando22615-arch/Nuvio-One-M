@@ -185,7 +185,7 @@ internal object DlnaCastController {
 
     fun select(renderer: Renderer) {
         val previous = active
-        if (previous != null && previous !== renderer) io.execute { action(previous, "Stop", mapOf("Speed" to "1")) }
+        if (previous != null && previous !== renderer) io.execute { action(previous, "Stop", emptyMap()) }
         active = renderer
         lastLive = false
         CastHost.lastPositionMs = 0L
@@ -194,15 +194,36 @@ internal object DlnaCastController {
         startPolling(renderer)
     }
 
-    fun load(request: CastLoad, mediaUrl: String, contentType: String): Boolean {
+    /**
+     * Sends [request] to the TV. [source] works out the link and its type; it runs here, off the main thread,
+     * because it may ask the provider first and start the phone's relay.
+     */
+    fun load(request: CastLoad, source: () -> Pair<String, String>?): Boolean {
         val renderer = active ?: return false
         lastLive = request.live
         io.execute {
-            val metadata = didlMetadata(request, mediaUrl, contentType)
-            val setResult = action(renderer, "SetAVTransportURI", mapOf(
-                "CurrentURI" to mediaUrl,
-                "CurrentURIMetaData" to metadata,
-            ))
+            val resolved = runCatching(source).onFailure { Log.w(TAG, "Couldn't prepare the stream", it) }.getOrNull()
+            if (resolved == null) {
+                publishMessage("This one only plays on the phone, so it can't be cast.")
+                return@execute
+            }
+            val (mediaUrl, contentType) = resolved
+            // Whatever the TV was playing goes first: some TVs won't take a new link while they're busy.
+            action(renderer, "Stop", mapOf("InstanceID" to "0"))
+            // TVs differ in which name they accept for a TS stream, and a few refuse any description at all,
+            // so try the likely ones in turn before giving up.
+            val mimes = if (contentType == "video/mp2t") listOf("video/mp2t", "video/mpeg") else listOf(contentType)
+            val attempts = mimes.map { it to true } + (mimes.first() to false)
+            var setResult: Result<String> = Result.failure(IllegalStateException("UPnP error"))
+            for ((mime, withMetadata) in attempts) {
+                setResult = action(renderer, "SetAVTransportURI", mapOf(
+                    "InstanceID" to "0",
+                    "CurrentURI" to mediaUrl,
+                    "CurrentURIMetaData" to if (withMetadata) didlMetadata(request, mediaUrl, mime) else "",
+                ))
+                if (setResult.isSuccess) break
+                Log.w(TAG, "SetAVTransportURI refused (mime=$mime metadata=$withMetadata): ${setResult.exceptionOrNull()?.message}")
+            }
             if (setResult.isFailure) {
                 publishMessage("The TV refused this stream (${setResult.exceptionOrNull()?.message ?: "UPnP error"}).")
                 return@execute
@@ -237,7 +258,7 @@ internal object DlnaCastController {
         val current = CastHost.ui.value
         if (current != null) CastHost.lastPositionMs = current.positionMs
         active = null
-        io.execute { action(renderer, "Stop", mapOf("Speed" to "1")) }
+        io.execute { action(renderer, "Stop", emptyMap()) }
         CastHost.ui.value = null
         CastRelay.stop()
     }
@@ -311,7 +332,9 @@ internal object DlnaCastController {
         controlUrl: String = renderer.avTransportUrl,
         serviceType: String = renderer.avTransportType,
     ): Result<String> = runCatching {
-        val inner = arguments.entries.joinToString("") { (key, value) -> "<$key>${xmlEscape(value)}</$key>" }
+        // UPnP wants InstanceID as the first argument of every AVTransport/RenderingControl action; strict TVs refuse it otherwise.
+        val ordered = if ("InstanceID" in arguments) arguments else mapOf("InstanceID" to "0") + arguments
+        val inner = ordered.entries.joinToString("") { (key, value) -> "<$key>${xmlEscape(value)}</$key>" }
         val envelope = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:$name xmlns:u="$serviceType">$inner</u:$name></s:Body></s:Envelope>"""
         val request = Request.Builder()
             .url(controlUrl)
@@ -328,7 +351,10 @@ internal object DlnaCastController {
     private fun didlMetadata(request: CastLoad, mediaUrl: String, mime: String): String {
         val title = xmlEscape(request.title)
         val url = xmlEscape(mediaUrl)
-        val protocolInfo = "http-get:*:$mime:*"
+        // DLNA TVs (LG webOS above all) check these flags: a live TS stream says it can't be sought and is streamed.
+        val features = if (mime == "video/mp2t" || mime == "video/mpeg") CastRelay.DLNA_TS_FEATURES
+            else "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+        val protocolInfo = "http-get:*:$mime:$features"
         return """<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="0" restricted="1"><dc:title>$title</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo="$protocolInfo">$url</res></item></DIDL-Lite>"""
     }
 

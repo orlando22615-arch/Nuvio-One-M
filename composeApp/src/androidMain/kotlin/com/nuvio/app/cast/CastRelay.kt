@@ -27,6 +27,9 @@ object CastRelay {
     private const val DEFAULT_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
+    /** DLNA: a live stream that can't be sought, sent as it comes (the flags LG and Samsung TVs expect). */
+    internal const val DLNA_TS_FEATURES = "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+
     private class Session(
         val key: String,
         val manifest: String?,
@@ -35,6 +38,8 @@ object CastRelay {
         val headers: Map<String, String>,
         val proxyBaseUrl: String,
         val direct: Boolean = false,
+        /** Served at /live.ts as one endless MPEG-TS stream, for DLNA TVs (an HLS source is joined segment by segment). */
+        val liveTs: Boolean = false,
     )
 
     private val sessions = ConcurrentHashMap<String, Session>()
@@ -107,9 +112,15 @@ object CastRelay {
         return "$proxyBaseUrl/m.mpd"
     }
 
-    /** Shares a phone-local or header-protected HTTP stream with the Cast receiver. */
+    /**
+     * Shares a phone-local or header-protected HTTP stream with the Cast receiver.
+     *
+     * With [liveTs] the receiver gets one endless MPEG-TS stream at `/live.ts` instead: DLNA TVs (LG webOS, Samsung)
+     * don't play HLS and refuse it ("Resource not found"), so an HLS source is fetched here segment by segment and
+     * passed on as plain TS, with the DLNA streaming headers those TVs ask for.
+     */
     @Synchronized
-    fun shareHttp(url: String, requestHeaders: Map<String, String>): String? {
+    fun shareHttp(url: String, requestHeaders: Map<String, String>, liveTs: Boolean = false): String? {
         val upstreamUrl = runCatching { URI(url) }.getOrNull() ?: return null
         if (upstreamUrl.scheme !in setOf("http", "https") || upstreamUrl.host.isNullOrBlank()) return null
         val address = lanAddress() ?: return null
@@ -129,10 +140,41 @@ object CastRelay {
             headers = safeHeaders,
             proxyBaseUrl = proxyBaseUrl,
             direct = true,
+            liveTs = liveTs,
         )
-        Log.i(TAG, "HTTP relay ready: host=$host:${socket.localPort} headers=${safeHeaders.keys} sourceScheme=${upstreamUrl.scheme}")
-        return "$proxyBaseUrl/s/0"
+        Log.i(TAG, "HTTP relay ready: host=$host:${socket.localPort} headers=${safeHeaders.keys} sourceScheme=${upstreamUrl.scheme} liveTs=$liveTs")
+        return if (liveTs) "$proxyBaseUrl/live.ts" else "$proxyBaseUrl/s/0"
     }
+
+    /**
+     * Whether [url] answers with an HLS playlist. Xtream providers usually serve a channel's ".m3u8" beside its ".ts",
+     * but not all of them do, and a Cast device that is handed a link that doesn't exist just shows its logo.
+     */
+    fun isHlsPlaylist(url: String, requestHeaders: Map<String, String>): Boolean = runCatching {
+        http.newCall(upstreamRequest(url, userAgentOf(requestHeaders), requestHeaders)).execute().use { response ->
+            if (!response.isSuccessful) {
+                Log.i(TAG, "HLS check: HTTP ${response.code} for ${url.substringBefore('?').takeLast(40)}")
+                return@use false
+            }
+            val prefix = runCatching { response.body?.source()?.peek()?.readUtf8(7) }.getOrNull().orEmpty()
+            prefix == "#EXTM3U" || response.header("Content-Type").orEmpty().contains("mpegurl", true)
+        }
+    }.getOrElse {
+        Log.w(TAG, "HLS check failed: ${it.message}")
+        false
+    }
+
+    private fun userAgentOf(headers: Map<String, String>): String =
+        headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value?.takeIf { it.isNotBlank() } ?: DEFAULT_UA
+
+    private fun upstreamRequest(url: String, userAgent: String, headers: Map<String, String>): Request =
+        Request.Builder().url(url).header("User-Agent", userAgent).apply {
+            headers.forEach { (name, value) ->
+                if (name.lowercase() !in setOf("user-agent", "host", "connection", "content-length", "transfer-encoding", "range")) {
+                    header(name, value)
+                }
+            }
+        }.build()
 
     /**
      * YouTube's manifest lists every picture and sound format it has (a hundred and more streams, in many codecs
@@ -225,9 +267,13 @@ object CastRelay {
         }
         val out = c.getOutputStream()
         if (request.startsWith("OPTIONS")) return@use simple(out, "204 No Content")
-        val m = Regex("""^(GET|HEAD) /c/([0-9a-f]+)/(m\.mpd|s/(\d+)(/[^ ?]*)?(\?[^ ]*)?) """).find(request) ?: return@use simple(out, "404 Not Found")
+        val m = Regex("""^(GET|HEAD) /c/([0-9a-f]+)/(m\.mpd|live\.ts|s/(\d+)(/[^ ?]*)?(\?[^ ]*)?) """).find(request) ?: return@use simple(out, "404 Not Found")
         val session = sessions[m.groupValues[2]] ?: return@use simple(out, "404 Not Found")
         val head = m.groupValues[1] == "HEAD"
+        if (m.groupValues[3] == "live.ts") {
+            if (!session.liveTs) return@use simple(out, "404 Not Found")
+            return@use serveLiveTs(out, session, head)
+        }
         if (m.groupValues[3] == "m.mpd") {
             Log.i(TAG, "Relay: the Cast device asked for the manifest")
             val body = session.manifest?.toByteArray() ?: return@use simple(out, "404 Not Found")
@@ -288,6 +334,127 @@ object CastRelay {
                 else r.body?.byteStream()?.use { it.copyTo(out, 32 * 1024) }
             }
             out.flush()
+        }
+    }
+
+    private fun liveTsHeaders(out: java.io.OutputStream) {
+        val h = StringBuilder("HTTP/1.1 200 OK\r\n")
+        cors(h)
+        h.append("Content-Type: video/mp2t\r\n")
+        h.append("transferMode.dlna.org: Streaming\r\n")
+        h.append("contentFeatures.dlna.org: $DLNA_TS_FEATURES\r\n")
+        h.append("Cache-Control: no-cache\r\nConnection: close\r\n\r\n")
+        out.write(h.toString().toByteArray())
+        out.flush()
+    }
+
+    /**
+     * The DLNA TV's stream. A HEAD (TVs check the link before they accept it) is answered here without touching the
+     * provider, which often allows just one connection. A GET opens the provider's link: a TS stream is passed on as it
+     * comes, an HLS playlist is followed and its segments are sent one after another, as one TS stream.
+     */
+    private fun serveLiveTs(out: java.io.OutputStream, session: Session, head: Boolean) {
+        if (head) return liveTsHeaders(out)
+        val source = session.upstream.firstOrNull() ?: return simple(out, "404 Not Found")
+        http.newCall(upstreamRequest(source, session.userAgent, session.headers)).execute().use { r ->
+            Log.i(TAG, "Relay: the TV opened the live stream -> provider ${r.code} ${r.header("Content-Type")}")
+            if (!r.isSuccessful) return simple(out, "502 Bad Gateway")
+            val body = r.body ?: return simple(out, "502 Bad Gateway")
+            val prefix = runCatching { body.source().peek().readUtf8(7) }.getOrNull().orEmpty()
+            val hls = prefix == "#EXTM3U" || r.header("Content-Type").orEmpty().contains("mpegurl", true)
+            if (!hls) {
+                liveTsHeaders(out)
+                body.byteStream().use { it.copyTo(out, 64 * 1024) }
+                out.flush()
+                return
+            }
+            val playlist = body.string()
+            pumpHls(out, session, r.request.url.toString(), playlist)
+        }
+    }
+
+    private class MediaPlaylist(val sequence: Long, val targetSeconds: Int, val segments: List<String>, val ended: Boolean)
+
+    private fun parseMediaPlaylist(text: String): MediaPlaylist {
+        var sequence = 0L
+        var target = 6
+        var ended = false
+        val segments = ArrayList<String>()
+        for (raw in text.lineSequence()) {
+            val line = raw.trim()
+            when {
+                line.isEmpty() -> Unit
+                line.startsWith("#EXT-X-MEDIA-SEQUENCE:") -> sequence = line.substringAfter(':').trim().toLongOrNull() ?: 0L
+                line.startsWith("#EXT-X-TARGETDURATION:") -> target = line.substringAfter(':').trim().toDoubleOrNull()?.toInt() ?: 6
+                line.startsWith("#EXT-X-ENDLIST") -> ended = true
+                line.startsWith("#") -> Unit
+                else -> segments += line
+            }
+        }
+        return MediaPlaylist(sequence, target.coerceIn(1, 20), segments, ended)
+    }
+
+    /** A playlist's text and the address it finally came from (after redirects). */
+    private fun fetchText(session: Session, url: String): Pair<String, String>? = runCatching {
+        http.newCall(upstreamRequest(url, session.userAgent, session.headers)).execute().use { r ->
+            if (r.isSuccessful) r.body?.string()?.let { it to r.request.url.toString() } else null
+        }
+    }.getOrNull()
+
+    private fun pumpHls(out: java.io.OutputStream, session: Session, firstUrl: String, firstText: String) {
+        var url = firstUrl
+        var text = firstText
+        if (text.contains("#EXT-X-STREAM-INF")) {
+            // A list of qualities: take the best one, so the TV gets the picture the tablet would.
+            val lines = text.lines().map { it.trim() }
+            val variants = lines.mapIndexedNotNull { i, line ->
+                if (!line.startsWith("#EXT-X-STREAM-INF")) return@mapIndexedNotNull null
+                val uri = lines.drop(i + 1).firstOrNull { it.isNotEmpty() && !it.startsWith("#") } ?: return@mapIndexedNotNull null
+                (Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L) to uri
+            }
+            val best = variants.maxByOrNull { it.first } ?: return simple(out, "502 Bad Gateway")
+            val fetched = fetchText(session, resolveReference(url, best.second)) ?: return simple(out, "502 Bad Gateway")
+            text = fetched.first
+            url = fetched.second
+        }
+        if (text.contains("#EXT-X-MAP") || Regex("#EXT-X-KEY:.*METHOD=(?!NONE)").containsMatchIn(text)) {
+            Log.w(TAG, "Relay: this HLS stream uses fMP4 or encrypted segments, which can't be sent on as TS")
+            return simple(out, "415 Unsupported Media Type")
+        }
+        liveTsHeaders(out)
+        var lastSent = Long.MIN_VALUE
+        var first = true
+        var failures = 0
+        while (sessions[session.key] === session) {
+            val playlist = parseMediaPlaylist(text)
+            val numbered = playlist.segments.mapIndexed { i, uri -> (playlist.sequence + i) to uri }
+            // The provider restarted its numbering: carry on from its current segments.
+            if (numbered.isNotEmpty() && lastSent != Long.MIN_VALUE && numbered.last().first < lastSent - 5) lastSent = Long.MIN_VALUE
+            var pending = numbered.filter { it.first > lastSent }
+            // Live: start near the live edge, like a player does.
+            if (first && !playlist.ended) pending = pending.takeLast(3)
+            first = false
+            for ((number, uri) in pending) {
+                if (sessions[session.key] !== session) return
+                runCatching {
+                    http.newCall(upstreamRequest(resolveReference(url, uri), session.userAgent, session.headers)).execute()
+                }.onFailure { Log.w(TAG, "Relay: segment $number failed: ${it.message}") }.getOrNull()?.use { r ->
+                    // An error writing to the TV (it stopped or switched) ends this stream.
+                    if (r.isSuccessful) r.body?.byteStream()?.use { it.copyTo(out, 64 * 1024) }
+                    else Log.w(TAG, "Relay: segment $number -> provider ${r.code}")
+                }
+                lastSent = number
+            }
+            out.flush()
+            if (playlist.ended) return
+            Thread.sleep((playlist.targetSeconds * 500L).coerceIn(1_000L, 5_000L))
+            val next = fetchText(session, url)
+            if (next == null) {
+                if (++failures >= 5) return
+            } else {
+                failures = 0
+                text = next.first
+            }
         }
     }
 

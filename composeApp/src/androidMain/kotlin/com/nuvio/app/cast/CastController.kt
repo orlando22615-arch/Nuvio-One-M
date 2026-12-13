@@ -5,6 +5,8 @@ import android.app.AlertDialog
 import android.app.Application
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.widget.Toast
 import androidx.mediarouter.app.MediaRouteChooserDialog
@@ -48,8 +50,7 @@ object CastController {
         CastHost.chooser = { showCombinedChooser(app) }
         CastHost.load = { req ->
             if (DlnaCastController.isActive()) {
-                val url = castUrlFor(req)
-                DlnaCastController.load(req, url, mimeFor(req.url, req.live, req.filename))
+                DlnaCastController.load(req) { dlnaSourceFor(req) }
             } else {
                 context?.let { send(it, req) } ?: false
             }
@@ -178,13 +179,55 @@ object CastController {
      * stream, so a live channel asks the provider for the HLS version of the link (".ts" -> ".m3u8", which Xtream
      * providers serve beside it); YouTube's local manifest is swapped for the video's own single stream.
      */
-    private fun castUrlFor(req: CastLoad): String {
-        // A Stalker portal's channel: the Cast device is given the portal's own (temporary) stream link.
-        var sourceUrl = if (com.nuvio.app.livetv.data.StalkerLinks.isStalker(req.url)) {
-            com.nuvio.app.livetv.data.StalkerLinks.resolveOffMain(req.url)
-        } else {
-            req.url
+    /** A Stalker portal's channel: the device is given the portal's own (temporary) stream link. */
+    private fun playableSource(url: String): String =
+        if (com.nuvio.app.livetv.data.StalkerLinks.isStalker(url)) com.nuvio.app.livetv.data.StalkerLinks.resolveOffMain(url) else url
+
+    /** The provider's HLS version of a live channel link (".ts" -> ".m3u8", as Xtream providers serve it), or null. */
+    private fun hlsVersionOf(url: String): String? {
+        val u = Uri.parse(url)
+        val path = u.path.orEmpty()
+        return when {
+            path.endsWith(".m3u8", ignoreCase = true) || "m3u8" in url.lowercase() -> url
+            path.endsWith(".ts", ignoreCase = true) -> u.buildUpon().path(path.dropLast(3) + ".m3u8").build().toString()
+            path.matches(Regex(""".*/live/[^/]+/[^/]+/\d+""")) -> u.buildUpon().path("$path.m3u8").build().toString()
+            else -> null
         }
+    }
+
+    /**
+     * What a DLNA TV is given, worked out off the main thread. Live TV and HLS always go through the phone's relay as
+     * one plain TS stream: DLNA TVs such as the LG C1 can't play HLS (they answer "Resource not found"), can't send the
+     * provider's headers, and can't reach the phone's own P2P links.
+     */
+    private fun dlnaSourceFor(req: CastLoad): Pair<String, String>? {
+        val mime = mimeFor(req.url, req.live, req.filename)
+        if (req.live || mime == "application/x-mpegURL") {
+            val source = playableSource(req.url)
+            val shared = CastRelay.shareHttp(source, req.headers, liveTs = true) ?: return null
+            Log.i(TAG, "DLNA: live=${req.live} from=${source.substringBefore('?').takeLast(40)} as one TS stream")
+            return shared to "video/mp2t"
+        }
+        return castUrlFor(req) to mime
+    }
+
+    /**
+     * What a Google Cast device (Shield, Chromecast) is given, worked out off the main thread. Its standard receiver
+     * plays HLS but not a bare TS stream, and only when every playlist and segment answers with CORS headers, which
+     * IPTV providers don't send: then the receiver just shows its logo. So a live channel goes as the provider's HLS
+     * version, checked first, and always through the phone's relay, which adds those headers (and the provider's own).
+     */
+    private fun googleCastSourceFor(req: CastLoad): Pair<String, String> {
+        if (!req.live) return castUrlFor(req) to mimeFor(req.url, req.live, req.filename)
+        val source = playableSource(req.url)
+        val hls = hlsVersionOf(source)?.takeIf { CastRelay.isHlsPlaylist(it, req.headers) }
+        if (hls == null) Log.w(TAG, "No HLS version of this channel; sending the TS stream, which the receiver may not play")
+        val url = hls ?: source
+        return (CastRelay.shareHttp(url, req.headers) ?: url) to if (hls != null) "application/x-mpegURL" else "video/mp2t"
+    }
+
+    private fun castUrlFor(req: CastLoad): String {
+        var sourceUrl = playableSource(req.url)
         com.nuvio.app.youtube.YouTubeMpdServer.castUrlFor(sourceUrl)?.let { return it }
         // YouTube's picture and sound come from a manifest only this phone holds: share it on the Wi-Fi, for this cast only.
         Regex("""/yt/([^./]+)\.mpd""").find(sourceUrl)?.groupValues?.get(1)?.let { id ->
@@ -209,15 +252,29 @@ object CastController {
         return sourceUrl
     }
 
+    private val worker = Executors.newSingleThreadExecutor()
+    private val mainThread = Handler(Looper.getMainLooper())
+
     private fun send(ctx: CastContext, req: CastLoad): Boolean {
-        val rmc = client(ctx)
+        if (client(ctx) == null) return false
+        // Working out the link may ask the provider first, so it runs off the main thread; the device is told on it.
+        worker.execute {
+            val (castUrl, mime) = runCatching { googleCastSourceFor(req) }
+                .onFailure { Log.w(TAG, "Couldn't prepare the stream", it) }
+                .getOrElse { req.url to mimeFor(req.url, req.live, req.filename) }
+            mainThread.post { sendToDevice(ctx, req, castUrl, mime) }
+        }
+        return true
+    }
+
+    private fun sendToDevice(ctx: CastContext, req: CastLoad, castUrl: String, mime: String) {
+        val rmc = client(ctx) ?: return
         val a = activity
-        if (rmc == null) return false
-        val castUrl = castUrlFor(req)
-        Log.i(TAG, "Sending: live=${req.live} from=${req.url.substringBefore('?').takeLast(40)} to=${castUrl.substringBefore('?').takeLast(40)} mime=${mimeFor(req.url, req.live, req.filename)}")
+        Log.i(TAG, "Sending: live=${req.live} from=${req.url.substringBefore('?').takeLast(40)} to=${castUrl.substringBefore('?').takeLast(40)} mime=$mime")
         if (!castable(castUrl)) {
             a?.runOnUiThread { Toast.makeText(a, "This one only plays on the phone, so it can't be cast.", Toast.LENGTH_LONG).show() }
-            return false
+            CastHost.stop?.invoke()
+            return
         }
         if (req.headers.isNotEmpty()) Log.i(TAG, "Provider headers relayed from phone: ${req.headers.keys}")
         val meta = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
@@ -227,7 +284,7 @@ object CastController {
         }
         val info = MediaInfo.Builder(castUrl)
             .setStreamType(if (req.live) MediaInfo.STREAM_TYPE_LIVE else MediaInfo.STREAM_TYPE_BUFFERED)
-            .setContentType(mimeFor(req.url, req.live, req.filename))
+            .setContentType(mime)
             .setMetadata(meta)
             .build()
         rmc.load(
@@ -242,7 +299,6 @@ object CastController {
             val current = CastHost.ui.value ?: return@setResultCallback
             CastHost.ui.value = current.copy(message = if (ok) null else "The Cast device couldn't play this one (${r.status.statusMessage ?: "error ${r.status.statusCode}"}).")
         }
-        return true
     }
 
     /** Sound formats the standard receiver often can't play (the picture plays, but silently). */
