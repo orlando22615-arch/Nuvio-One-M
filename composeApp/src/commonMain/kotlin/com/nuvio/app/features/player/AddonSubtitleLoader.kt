@@ -92,7 +92,10 @@ internal fun addonSubtitleRequests(
     videoId: String,
     extras: SubtitleRequestExtras? = null,
 ): List<SubtitleAddonRequest> {
-    if (ServerItemRef.isServerId(videoId)) return emptyList()
+    if (ServerItemRef.isServerId(videoId)) {
+        subtitleLog.i { "Add-on subtitles: none asked, $videoId is a server item" }
+        return emptyList()
+    }
     val requestType = canonicalSubtitleType(type)
     return AddonRepository.uiState.value.addons.enabledAddons().mapNotNull { addon ->
         val manifest = addon.manifest ?: return@mapNotNull null
@@ -105,8 +108,12 @@ internal fun addonSubtitleRequests(
             addonId = manifest.id,
             addonName = addon.displayTitle,
         )
+    }.also { requests ->
+        subtitleLog.i { "Add-on subtitles for $requestType $videoId: asking ${requests.size} add-on(s) ${requests.map { it.addonName }}" }
     }
 }
+
+private val subtitleLog = co.touchlab.kermit.Logger.withTag("NuvioSubs")
 
 internal suspend fun loadAddonSubtitles(
     requests: List<SubtitleAddonRequest>,
@@ -120,8 +127,10 @@ internal suspend fun loadAddonSubtitles(
                 }.orEmpty()
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
+                subtitleLog.w { "Add-on subtitles from ${request.addonName} failed: ${error.message}" }
                 emptyList()
             }
+            subtitleLog.i { "Add-on subtitles from ${request.addonName}: ${subtitles.size}" }
             currentCoroutineContext().ensureActive()
             onLoaded(request, subtitles)
             subtitles

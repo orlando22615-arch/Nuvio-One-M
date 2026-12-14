@@ -104,6 +104,7 @@ internal class VodRemux private constructor(
                             allAudio += i
                             if (type != 0) audios += Audio(i, type, channels, format, language)
                         }
+                        !mime.startsWith("video/") -> Log.i(TAG, "VOD other track $i: $mime, language=${format.getString(MediaFormat.KEY_LANGUAGE)}")
                     }
                 }
                 // The sound picked on the cast screen; else the one playing on the phone (by language, then by its
