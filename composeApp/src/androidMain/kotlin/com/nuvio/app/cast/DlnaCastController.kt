@@ -212,7 +212,13 @@ internal object DlnaCastController {
             action(renderer, "Stop", mapOf("InstanceID" to "0"))
             // TVs differ in which name they accept for a TS stream, and a few refuse any description at all,
             // so try the likely ones in turn before giving up.
-            val mimes = if (contentType == "video/mp2t") listOf("video/mp2t", "video/mpeg") else listOf(contentType)
+            val mimes = when (contentType) {
+                "video/mp2t" -> listOf("video/mp2t", "video/mpeg")
+                // MKV goes by two names; LG's webOS knows video/x-mkv.
+                "video/x-mkv" -> listOf("video/x-mkv", "video/x-matroska")
+                else -> listOf(contentType)
+            }
+            Log.i(TAG, "DLNA: sending ${if (mediaUrl.contains("/c/")) "through the phone" else "the source's own link"} as $mimes")
             val attempts = mimes.map { it to true } + (mimes.first() to false)
             var setResult: Result<String> = Result.failure(IllegalStateException("UPnP error"))
             for ((mime, withMetadata) in attempts) {
@@ -353,7 +359,7 @@ internal object DlnaCastController {
         val url = xmlEscape(mediaUrl)
         // DLNA TVs (LG webOS above all) check these flags: a live TS stream says it can't be sought and is streamed.
         val features = if (mime == "video/mp2t" || mime == "video/mpeg") CastRelay.DLNA_TS_FEATURES
-            else "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+            else CastRelay.DLNA_FILE_FEATURES
         val protocolInfo = "http-get:*:$mime:$features"
         return """<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="0" restricted="1"><dc:title>$title</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo="$protocolInfo">$url</res></item></DIDL-Lite>"""
     }

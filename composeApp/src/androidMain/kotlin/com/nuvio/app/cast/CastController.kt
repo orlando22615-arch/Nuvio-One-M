@@ -317,6 +317,22 @@ object CastController {
             Log.i(TAG, "DLNA: live=${req.live} from=${source.substringBefore('?').takeLast(40)} as one TS stream")
             return shared to "video/mp2t"
         }
+        // A film: through the phone, under a name with the right extension and with DLNA's headers. TVs refuse many
+        // providers' links themselves (they check them with HEAD, or are sent elsewhere first).
+        val source = playableSource(req.url)
+        if ("/yt/" !in source) {
+            val (name, dlnaMime) = when (mime) {
+                "video/x-matroska" -> "film.mkv" to "video/x-mkv"
+                "video/mp4" -> "film.mp4" to "video/mp4"
+                else -> null to mime
+            }
+            if (name != null) {
+                CastRelay.shareHttp(source, req.headers, fileName = name, dlna = true)?.let { shared ->
+                    Log.i(TAG, "DLNA: film through the phone as $name")
+                    return shared to dlnaMime
+                }
+            }
+        }
         return castUrlFor(req) to mime
     }
 

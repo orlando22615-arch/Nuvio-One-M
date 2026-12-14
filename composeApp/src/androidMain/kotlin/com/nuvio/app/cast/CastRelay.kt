@@ -30,6 +30,9 @@ object CastRelay {
     /** DLNA: a live stream that can't be sought, sent as it comes (the flags LG and Samsung TVs expect). */
     internal const val DLNA_TS_FEATURES = "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 
+    /** DLNA: a film file that can be sought by byte range. */
+    internal const val DLNA_FILE_FEATURES = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+
     private class Session(
         val key: String,
         val manifest: String?,
@@ -44,6 +47,8 @@ object CastRelay {
         val stereo: StereoAudio? = null,
         /** A film or episode the phone turns into HLS itself (/vod.m3u8, /v.m3u8, /v/N.ts and its subtitles /tT...). */
         val vod: VodRemux? = null,
+        /** A film for a DLNA TV: answered with the DLNA headers, and a HEAD with a GET's headers (sources often refuse HEAD). */
+        val dlna: Boolean = false,
     )
 
     private val sessions = ConcurrentHashMap<String, Session>()
@@ -129,6 +134,9 @@ object CastRelay {
         requestHeaders: Map<String, String>,
         liveTs: Boolean = false,
         stereoAudio: Boolean = false,
+        /** Served under this file name (such as film.mkv), for TVs that go by the link's extension; then not rewritten. */
+        fileName: String? = null,
+        dlna: Boolean = false,
     ): String? {
         val upstreamUrl = runCatching { URI(url) }.getOrNull() ?: return null
         if (upstreamUrl.scheme !in setOf("http", "https") || upstreamUrl.host.isNullOrBlank()) return null
@@ -148,12 +156,17 @@ object CastRelay {
                 ?.takeIf { it.isNotBlank() } ?: DEFAULT_UA,
             headers = safeHeaders,
             proxyBaseUrl = proxyBaseUrl,
-            direct = true,
+            direct = fileName == null,
             liveTs = liveTs,
             stereo = if (stereoAudio) StereoAudio() else null,
+            dlna = dlna,
         )
         Log.i(TAG, "HTTP relay ready: host=$host:${socket.localPort} headers=${safeHeaders.keys} sourceScheme=${upstreamUrl.scheme} liveTs=$liveTs")
-        return if (liveTs) "$proxyBaseUrl/live.ts" else "$proxyBaseUrl/s/0"
+        return when {
+            liveTs -> "$proxyBaseUrl/live.ts"
+            fileName != null -> "$proxyBaseUrl/s/0/$fileName"
+            else -> "$proxyBaseUrl/s/0"
+        }
     }
 
     /**
@@ -405,7 +418,7 @@ object CastRelay {
             headers["if-range"]?.let { header("If-Range", it) }
             headers["if-none-match"]?.let { header("If-None-Match", it) }
             headers["if-modified-since"]?.let { header("If-Modified-Since", it) }
-            if (head) head()
+            if (head && !session.dlna) head()
         }.build()
         http.newCall(req).execute().use { r ->
             if (index < 6 || !r.isSuccessful) Log.i(TAG, "Relay: stream $index range=${headers["range"]} -> YouTube ${r.code} ${r.header("Content-Type")} ${r.header("Content-Length")}")
@@ -444,6 +457,10 @@ object CastRelay {
             contentLength?.let { h.append("Content-Length: $it\r\n") }
             for (name in listOf("Content-Range", "Accept-Ranges", "ETag", "Last-Modified")) {
                 r.header(name)?.let { h.append("$name: $it\r\n") }
+            }
+            if (session.dlna && r.isSuccessful) {
+                h.append("transferMode.dlna.org: Streaming\r\n")
+                h.append("contentFeatures.dlna.org: $DLNA_FILE_FEATURES\r\n")
             }
             h.append("Connection: close\r\n\r\n")
             out.write(h.toString().toByteArray())
