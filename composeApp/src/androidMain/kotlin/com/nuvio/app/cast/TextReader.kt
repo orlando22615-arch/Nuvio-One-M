@@ -53,7 +53,8 @@ internal interface TextReader {
                 .setAllowCrossProtocolRedirects(true)
                 .setDefaultRequestProperties(headers.filterKeys { !it.equals("User-Agent", true) })
                 .apply { if (userAgent != null) setUserAgent(userAgent) }
-            val extractor = MediaExtractorCompat(DefaultExtractorsFactory(), http)
+            // Raw SubRip/SSA samples (which SubtitleText reads), not Media3's own parsed form.
+            val extractor = MediaExtractorCompat(DefaultExtractorsFactory().setTextTrackTranscodingEnabled(false), http)
             extractor.setDataSource(Uri.parse(url), 0L)
             return object : TextReader {
                 override val trackCount get() = extractor.trackCount

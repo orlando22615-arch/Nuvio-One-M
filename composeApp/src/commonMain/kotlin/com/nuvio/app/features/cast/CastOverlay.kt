@@ -57,9 +57,13 @@ fun CastOverlay(ui: CastUi, title: String, live: Boolean, onChangeSource: (() ->
                 Text(clock(ui.positionMs) + "  /  " + clock(ui.durationMs), color = Color(0xFFB0B0B8))
             }
             Row(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (!live) RoundButton(Icons.Rounded.Replay10) { CastHost.seekTo?.invoke((ui.positionMs - 10_000L).coerceAtLeast(0L)) }
+                if (!live) RoundButton(Icons.Rounded.Replay10) {
+                    CastHost.skip?.invoke(-10_000L) ?: CastHost.seekTo?.invoke((ui.positionMs - 10_000L).coerceAtLeast(0L))
+                }
                 RoundButton(if (ui.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, big = true) { CastHost.togglePlayback?.invoke() }
-                if (!live) RoundButton(Icons.Rounded.Forward10) { CastHost.seekTo?.invoke(ui.positionMs + 10_000L) }
+                if (!live) RoundButton(Icons.Rounded.Forward10) {
+                    CastHost.skip?.invoke(10_000L) ?: CastHost.seekTo?.invoke(ui.positionMs + 10_000L)
+                }
             }
             // Sound track and subtitles on the device, each in a list to pick from; one under the other, so they fit a phone too.
             Column(verticalArrangement = Arrangement.spacedBy(4.dp), horizontalAlignment = Alignment.CenterHorizontally) {

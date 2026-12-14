@@ -66,6 +66,8 @@ object CastHost {
 
     var togglePlayback: (() -> Unit)? = null
     var seekTo: ((Long) -> Unit)? = null
+    /** Jumps by this many ms; quick presses add up into one jump. Null: use [seekTo]. */
+    var skip: ((Long) -> Unit)? = null
     var stop: (() -> Unit)? = null
     var selectAudio: ((Long) -> Unit)? = null
     /** Add-on subtitles the phone found after casting started, to offer on the device too. */

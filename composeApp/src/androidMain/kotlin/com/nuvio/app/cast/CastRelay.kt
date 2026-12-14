@@ -306,6 +306,19 @@ object CastRelay {
         out.flush()
     }
 
+    /** Whether the other side has closed this connection (it gave up waiting), checked without waiting. */
+    private fun Socket.peerGone(): Boolean = runCatching {
+        val before = soTimeout
+        soTimeout = 1
+        try {
+            getInputStream().read() == -1
+        } catch (_: java.net.SocketTimeoutException) {
+            false
+        } finally {
+            soTimeout = before
+        }
+    }.getOrDefault(true)
+
     private fun handle(client: Socket) = client.use { c ->
         val input = c.getInputStream().bufferedReader()
         val request = input.readLine().orEmpty()
@@ -339,7 +352,8 @@ object CastRelay {
             }
             if (head) return@use simple(out, "200 OK", "text/vtt; charset=utf-8")
             val index = t.groupValues[5].toInt()
-            val vtt = runCatching { remux.textSegment(track, index) }.getOrElse {
+            val vtt = runCatching { remux.textSegment(track, index) { c.peerGone() } }.getOrElse {
+                if (it is VodRemux.Abandoned) return@use
                 Log.w(TAG, "VOD subtitle segment $index of track $track failed", it)
                 return@use simple(out, "500 Internal Server Error")
             } ?: return@use simple(out, "404 Not Found")
@@ -356,7 +370,8 @@ object CastRelay {
             }
             if (head) return@use simple(out, "200 OK", "video/mp2t")
             val index = v.groupValues[4].toInt()
-            val body = runCatching { remux.segment(index) }.getOrElse {
+            val body = runCatching { remux.segment(index) { c.peerGone() } }.getOrElse {
+                if (it is VodRemux.Abandoned) return@use
                 Log.w(TAG, "VOD segment $index failed", it)
                 return@use simple(out, "500 Internal Server Error")
             }

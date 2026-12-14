@@ -65,10 +65,12 @@ internal class VodRemux private constructor(
         textTracks.firstOrNull { it.track == track }?.let { segmenter.playlist("t$track/", ".vtt") }
 
     @Synchronized
-    fun segment(index: Int): ByteArray {
+    fun segment(index: Int, abandoned: () -> Boolean = { false }): ByteArray {
         check(!released) { "Casting ended" }
         require(index in 0 until segmenter.segmentCount) { "No segment $index" }
         made[index]?.let { return it }
+        // After a jump the device gives up on what it asked for before; those requests wait here, and are skipped.
+        if (abandoned()) throw Abandoned()
         val started = System.currentTimeMillis()
         val ts = segmenter.segment(index)
         val out = stereo.process("v$index", ts)
@@ -78,13 +80,23 @@ internal class VodRemux private constructor(
     }
 
     /** Segment [index] of subtitle [track] as WebVTT. */
-    fun textSegment(track: Int, index: Int): String? {
+    fun textSegment(track: Int, index: Int, abandoned: () -> Boolean = { false }): String? {
         val t = textTracks.firstOrNull { it.track == track } ?: return null
         require(index in 0 until segmenter.segmentCount) { "No segment $index" }
         if (openTextReader != null) {
+            synchronized(vttMade) { vttMade["$track/$index"] }?.let { return it }
             val start = index * segmentUs
             val end = minOf(start + segmentUs, durationUs)
-            return segmenter.vttSegment(index, track, t.mime, readTexts(track, start, end), ::decodeText)
+            val started = System.currentTimeMillis()
+            val samples = readTexts(track, start, end, abandoned)
+            var failed = 0
+            val vtt = segmenter.vttSegment(index, track, t.mime, samples) { mime, sample ->
+                decodeText(mime, sample).also { if (it == null && sample.data.size > 2) failed++ }
+            }
+            val lines = Regex(" --> ").findAll(vtt).count()
+            Log.i(TAG, "VOD subtitles track $track segment $index: ${samples.size} samples, $lines lines, $failed not readable, ${System.currentTimeMillis() - started} ms")
+            synchronized(vttMade) { vttMade["$track/$index"] = vtt }
+            return vtt
         }
         return synchronized(this) {
             // Read along with the picture: make that segment when it isn't made yet.
@@ -101,6 +113,14 @@ internal class VodRemux private constructor(
             SubtitleText.decode("text/vtt", text.toByteArray())?.let { it to us.takeIf { d -> d > 0 } }
         } else SubtitleText.decode(mime, sample.data)?.let { it to SubtitleText.durationOf(mime, sample.data) }
 
+    /** Subtitle segments already made (small): the device asks for some more than once. */
+    private val vttMade = object : LinkedHashMap<String, String>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > 300
+    }
+
+    /** A request the device has given up on, so it isn't made. */
+    class Abandoned : Exception("The Cast device gave up on this request")
+
     private val segmentUs get() = segmenter.segmentUs
     private val durationUs get() = segmenter.durationUs
     private val textLock = Any()
@@ -114,8 +134,9 @@ internal class VodRemux private constructor(
      * The samples of subtitle [track] from the one at or before [fromUs] up to the first at or after [toUs] (which
      * ends the line before it), read on their own, apart from the picture: only that track is selected.
      */
-    private fun readTexts(track: Int, fromUs: Long, toUs: Long): List<VodSegmenter.Sample> = synchronized(textLock) {
+    private fun readTexts(track: Int, fromUs: Long, toUs: Long, abandoned: () -> Boolean): List<VodSegmenter.Sample> = synchronized(textLock) {
         check(!released) { "Casting ended" }
+        if (abandoned()) throw Abandoned()
         lastTexts?.takeIf { it.track == track && fromUs >= it.fromUs && toUs <= it.untilUs }?.let { return@synchronized it.samples }
         val started = System.currentTimeMillis()
         val reader = textReader ?: openTextReader!!().also { textReader = it }
@@ -144,7 +165,6 @@ internal class VodRemux private constructor(
         }
         val took = System.currentTimeMillis() - started
         lastTexts = TextSpan(track, fromUs, untilUs, out)
-        if (took > 1000) Log.i(TAG, "VOD subtitles $track for ${fromUs / 1_000_000}-${toUs / 1_000_000} s: ${out.size} lines in $took ms")
         out
     }
 

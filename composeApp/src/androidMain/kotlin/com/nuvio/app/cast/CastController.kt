@@ -76,7 +76,30 @@ object CastController {
 
     private fun bindGoogleControls(ctx: CastContext) {
         CastHost.togglePlayback = { client(ctx)?.togglePlayback() }
-        CastHost.seekTo = { ms -> client(ctx)?.seek(MediaSeekOptions.Builder().setPosition(ms.coerceAtLeast(0L)).build()) }
+        CastHost.seekTo = { ms ->
+            pendingSkip = null
+            mainThread.removeCallbacks(sendSkip)
+            client(ctx)?.seek(MediaSeekOptions.Builder().setPosition(ms.coerceAtLeast(0L)).build())
+        }
+        // Each jump makes the device (and the phone, for a remade film) start loading anew: quick presses of
+        // the 10-second buttons become one jump, sent once they stop.
+        CastHost.skip = skip@{ delta ->
+            if (DlnaCastController.isActive()) {
+                CastHost.ui.value?.let { ui -> CastHost.seekTo?.invoke((ui.positionMs + delta).coerceAtLeast(0L)) }
+                return@skip
+            }
+            val base = pendingSkip ?: client(ctx)?.approximateStreamPosition ?: 0L
+            val target = (base + delta).coerceAtLeast(0L)
+            pendingSkip = target
+            CastHost.ui.value = CastHost.ui.value?.copy(positionMs = target)
+            mainThread.removeCallbacks(sendSkip)
+            sendSkip = Runnable {
+                val to = pendingSkip ?: return@Runnable
+                pendingSkip = null
+                client(ctx)?.seek(MediaSeekOptions.Builder().setPosition(to).build())
+            }
+            mainThread.postDelayed(sendSkip, 450L)
+        }
         CastHost.stop = {
             if (DlnaCastController.isActive()) DlnaCastController.stop()
             else ctx.sessionManager.endCurrentSession(true)
@@ -103,6 +126,9 @@ object CastController {
         CastHost.setVolume = { v -> runCatching { ctx.sessionManager.currentCastSession?.volume = v.toDouble().coerceIn(0.0, 1.0) } }
         CastHost.setMuted = { m -> runCatching { ctx.sessionManager.currentCastSession?.isMute = m } }
     }
+
+    @Volatile private var pendingSkip: Long? = null
+    private var sendSkip = Runnable {}
 
     private const val REMUX_AUDIO_BASE = 1_000L
     private const val SUBTITLE_ID_BASE = 2_000L
@@ -498,7 +524,7 @@ object CastController {
         }
         if (named.isNotEmpty() && old.audioTracks != named) Log.i(TAG, "Device sound tracks: " + tracks.joinToString { "${it.id}:${it.name}/${it.language}/${it.contentType}" } + " active=$active")
         CastHost.ui.value = old.copy(
-            deviceName = name, playing = rmc.isPlaying, positionMs = progress, durationMs = duration.coerceAtLeast(0L),
+            deviceName = name, playing = rmc.isPlaying, positionMs = pendingSkip ?: progress, durationMs = duration.coerceAtLeast(0L),
             audioTracks = named, activeAudio = active,
             subtitleTracks = subtitles, activeSubtitle = activeSubtitle,
             audioOffsetMs = if (StereoAudio.transcoding) StereoAudio.offsetMs else null,
