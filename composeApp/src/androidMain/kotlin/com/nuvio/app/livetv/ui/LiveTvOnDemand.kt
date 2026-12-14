@@ -492,6 +492,25 @@ private fun ManageGroupsDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(Res.string.live_tv_ui_manage_groups)) },
         text = {
+          Column {
+            // Quick: switch a whole country on or off ("NL", "PT", "UK" ...), or everything off.
+            val countries = remember(categories) {
+                categories.groupBy { vodCountryOf(it.name) }.filterKeys { it.isNotEmpty() }
+                    .entries.sortedByDescending { it.value.size }.map { it.key to it.value.map(VodCategory::uid) }
+            }
+            if (countries.size > 1) {
+                androidx.compose.foundation.lazy.LazyRow(
+                    Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    item(key = "none") { Chip("Alles uit", false) { shownIds = emptySet() } }
+                    items(countries.size, key = { countries[it].first }) { i ->
+                        val (cc, ids) = countries[i]
+                        val allOn = ids.all { it in shownIds }
+                        Chip(cc, allOn) { shownIds = if (allOn) shownIds - ids.toSet() else shownIds + ids }
+                    }
+                }
+            }
             androidx.compose.foundation.lazy.LazyColumn(Modifier.height(380.dp)) {
                 items(list.size, key = { list[it] }) { i ->
                     val c = byId[list[i]] ?: return@items
@@ -509,6 +528,7 @@ private fun ManageGroupsDialog(
                     }
                 }
             }
+          }
         },
         confirmButton = { TextButton(onClick = { onSave(list.toSet() - shownIds, list, newNames) }) { Text(stringResource(Res.string.action_done)) } },
         dismissButton = {
@@ -527,6 +547,11 @@ private fun ManageGroupsDialog(
         )
     }
 }
+
+/** Country tag in front of a provider group: "NL | NETFLIX" -> "NL", "EX-YU | ..." -> "EXYU", "" when there's none. */
+internal fun vodCountryOf(name: String): String =
+    Regex("""^\W*([A-Za-z][A-Za-z-]{1,5})\s*[|:\u2502]""").find(name)?.groupValues?.get(1)
+        ?.replace("-", "")?.uppercase().orEmpty()
 
 private fun textAlignmentCentre() = androidx.compose.ui.text.TextStyle(textAlign = androidx.compose.ui.text.style.TextAlign.Center)
 
