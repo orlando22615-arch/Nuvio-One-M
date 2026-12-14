@@ -127,6 +127,7 @@ class LiveTvPreferences(
         val frameRateMode = stringPreferencesKey("frame_rate_mode")
         val onDemandInSidebar = booleanPreferencesKey("on_demand_in_sidebar")
         val onDemandHomeRowEnabled = booleanPreferencesKey("on_demand_home_row_enabled")
+        val vodCatalogsOnHome = booleanPreferencesKey("vod_catalogs_on_home")
         val recordingsInSidebar = booleanPreferencesKey("recordings_in_sidebar")
         val sideMenuOrder = stringPreferencesKey("side_menu_order")
         val sideMenuHidden = stringPreferencesKey("side_menu_hidden")
@@ -398,6 +399,7 @@ class LiveTvPreferences(
             frameRateMode = p[Keys.frameRateMode] ?: if (p[Keys.matchFrameRate] == true) "START_STOP" else d.frameRateMode,
             onDemandInSidebar = p[Keys.onDemandInSidebar] ?: d.onDemandInSidebar,
             onDemandHomeRowEnabled = p[Keys.onDemandHomeRowEnabled] ?: d.onDemandHomeRowEnabled,
+            vodCatalogsOnHome = p[Keys.vodCatalogsOnHome] ?: d.vodCatalogsOnHome,
             recordingsInSidebar = p[Keys.recordingsInSidebar] ?: d.recordingsInSidebar,
             sideMenuOrder = p[Keys.sideMenuOrder] ?: d.sideMenuOrder,
             sideMenuHidden = p[Keys.sideMenuHidden] ?: d.sideMenuHidden,
@@ -692,6 +694,7 @@ class LiveTvPreferences(
         p[Keys.matchFrameRate] = s.matchFrameRate
         p[Keys.onDemandInSidebar] = s.onDemandInSidebar
         p[Keys.onDemandHomeRowEnabled] = s.onDemandHomeRowEnabled
+        p[Keys.vodCatalogsOnHome] = s.vodCatalogsOnHome
         p[Keys.recordingsInSidebar] = s.recordingsInSidebar
         p[Keys.sideMenuOrder] = s.sideMenuOrder
         p[Keys.sideMenuHidden] = s.sideMenuHidden

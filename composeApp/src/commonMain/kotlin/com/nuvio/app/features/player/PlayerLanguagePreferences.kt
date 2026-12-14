@@ -492,6 +492,22 @@ fun resolvePreferredAudioLanguageTargets(
     secondaryPreferredAudioLanguage: String?,
     deviceLanguages: List<String>,
     contentOriginalLanguage: String? = null,
+    tertiaryPreferredAudioLanguage: String? = null,
+): List<String> = resolvePreferredAudioLanguageTargetsOf(
+    preferredAudioLanguage, secondaryPreferredAudioLanguage, deviceLanguages, contentOriginalLanguage,
+).let { targets ->
+    val third = normalizeLanguageCode(tertiaryPreferredAudioLanguage)?.takeUnless {
+        it == AudioLanguageOption.DEFAULT || it == AudioLanguageOption.DEVICE || it == AudioLanguageOption.ORIGINAL ||
+            it == SubtitleLanguageOption.NONE || it == SubtitleLanguageOption.FORCED
+    }
+    (targets + listOfNotNull(third)).distinct()
+}
+
+private fun resolvePreferredAudioLanguageTargetsOf(
+    preferredAudioLanguage: String,
+    secondaryPreferredAudioLanguage: String?,
+    deviceLanguages: List<String>,
+    contentOriginalLanguage: String?,
 ): List<String> {
     fun normalize(language: String?): String? {
         val normalized = normalizeLanguageCode(language)
@@ -542,6 +558,40 @@ fun resolvePreferredAudioLanguageTargets(
 }
 
 fun resolvePreferredSubtitleLanguageTargets(
+    preferredSubtitleLanguage: String,
+    secondaryPreferredSubtitleLanguage: String?,
+    deviceLanguages: List<String>,
+    tertiaryPreferredSubtitleLanguage: String? = null,
+): List<String> = resolvePreferredSubtitleLanguageTargetsOf(
+    preferredSubtitleLanguage, secondaryPreferredSubtitleLanguage, deviceLanguages,
+).let { targets ->
+    val third = normalizeLanguageCode(tertiaryPreferredSubtitleLanguage)?.takeUnless {
+        it == SubtitleLanguageOption.NONE || it == AudioLanguageOption.DEFAULT
+    }
+    (targets + listOfNotNull(third)).distinct()
+}
+
+/**
+ * The stored "second choice" may hold a third one too: "pt" or "pt,en". Split into
+ * (second, third), each normalized.
+ */
+internal fun String?.splitFollowUpLanguages(): Pair<String?, String?> {
+    val parts = this?.split(',')?.map { it.trim().ifEmpty { null } }.orEmpty()
+    return normalizeLanguageCode(parts.getOrNull(0)) to normalizeLanguageCode(parts.getOrNull(1))
+}
+
+/** Second and third choice as one stored value: "pt", "pt,en", or null when both are empty. */
+internal fun joinFollowUpLanguages(second: String?, third: String?): String? {
+    val s = second?.takeIf { it.isNotBlank() }
+    val t = third?.takeIf { it.isNotBlank() }
+    return when {
+        s == null && t == null -> null
+        t == null -> s
+        else -> "${s.orEmpty()},$t"
+    }
+}
+
+private fun resolvePreferredSubtitleLanguageTargetsOf(
     preferredSubtitleLanguage: String,
     secondaryPreferredSubtitleLanguage: String?,
     deviceLanguages: List<String>,

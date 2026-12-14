@@ -461,6 +461,7 @@ internal fun preferredSubtitleTargetsForSettings(settings: PlayerSettingsUiState
         preferredSubtitleLanguage = settings.preferredSubtitleLanguage,
         secondaryPreferredSubtitleLanguage = settings.secondaryPreferredSubtitleLanguage,
         deviceLanguages = DeviceLanguagePreferences.preferredLanguageCodes(),
+        tertiaryPreferredSubtitleLanguage = settings.tertiaryPreferredSubtitleLanguage,
     ).filterNot { it == SubtitleLanguageOption.FORCED }
 }
 

@@ -58,8 +58,11 @@ data class PlayerSettingsUiState(
     val externalPlayerId: String? = ExternalPlayerPlatform.defaultPlayerId(),
     val preferredAudioLanguage: String = AudioLanguageOption.DEVICE,
     val secondaryPreferredAudioLanguage: String? = null,
+    /** Third choice, tried after the first two (e.g. Dutch, then Portuguese, then English). */
+    val tertiaryPreferredAudioLanguage: String? = null,
     val preferredSubtitleLanguage: String = SubtitleLanguageOption.NONE,
     val secondaryPreferredSubtitleLanguage: String? = null,
+    val tertiaryPreferredSubtitleLanguage: String? = null,
     val subtitleStyle: SubtitleStyleState = SubtitleStyleState.DEFAULT,
     val streamReuseLastLinkEnabled: Boolean = false,
     val streamReuseLastLinkCacheHours: Int = 24,
@@ -190,8 +193,10 @@ object PlayerSettingsRepository {
     private var externalPlayerId: String? = ExternalPlayerPlatform.defaultPlayerId()
     private var preferredAudioLanguage = AudioLanguageOption.DEVICE
     private var secondaryPreferredAudioLanguage: String? = null
+    private var tertiaryPreferredAudioLanguage: String? = null
     private var preferredSubtitleLanguage = SubtitleLanguageOption.NONE
     private var secondaryPreferredSubtitleLanguage: String? = null
+    private var tertiaryPreferredSubtitleLanguage: String? = null
     private var subtitleStyle = SubtitleStyleState.DEFAULT
     private var streamReuseLastLinkEnabled = false
     private var streamReuseLastLinkCacheHours = 24
@@ -309,8 +314,10 @@ object PlayerSettingsRepository {
         externalPlayerId = ExternalPlayerPlatform.defaultPlayerId()
         preferredAudioLanguage = AudioLanguageOption.DEVICE
         secondaryPreferredAudioLanguage = null
+        tertiaryPreferredAudioLanguage = null
         preferredSubtitleLanguage = SubtitleLanguageOption.NONE
         secondaryPreferredSubtitleLanguage = null
+        tertiaryPreferredSubtitleLanguage = null
         subtitleStyle = SubtitleStyleState.DEFAULT
         streamReuseLastLinkEnabled = false
         streamReuseLastLinkCacheHours = 24
@@ -425,13 +432,18 @@ object PlayerSettingsRepository {
         preferredAudioLanguage =
             normalizeLanguageCode(PlayerSettingsStorage.loadPreferredAudioLanguage())
                 ?: AudioLanguageOption.DEVICE
-        secondaryPreferredAudioLanguage =
-            normalizeLanguageCode(PlayerSettingsStorage.loadSecondaryPreferredAudioLanguage())
+        // The second and third choice share one stored value, "pt" or "pt,en".
+        PlayerSettingsStorage.loadSecondaryPreferredAudioLanguage().splitFollowUpLanguages().let { (second, third) ->
+            secondaryPreferredAudioLanguage = second
+            tertiaryPreferredAudioLanguage = third
+        }
         preferredSubtitleLanguage =
             normalizeLanguageCode(PlayerSettingsStorage.loadPreferredSubtitleLanguage())
                 ?: SubtitleLanguageOption.NONE
-        secondaryPreferredSubtitleLanguage =
-            normalizeLanguageCode(PlayerSettingsStorage.loadSecondaryPreferredSubtitleLanguage())
+        PlayerSettingsStorage.loadSecondaryPreferredSubtitleLanguage().splitFollowUpLanguages().let { (second, third) ->
+            secondaryPreferredSubtitleLanguage = second
+            tertiaryPreferredSubtitleLanguage = third
+        }
         subtitleStyle = SubtitleStyleState(
             textColor = subtitleColorFromStorage(PlayerSettingsStorage.loadSubtitleTextColor())
                 ?: SubtitleStyleState.DEFAULT.textColor,
@@ -798,7 +810,16 @@ object PlayerSettingsRepository {
         if (secondaryPreferredAudioLanguage == normalized) return
         secondaryPreferredAudioLanguage = normalized
         publish()
-        PlayerSettingsStorage.saveSecondaryPreferredAudioLanguage(normalized)
+        PlayerSettingsStorage.saveSecondaryPreferredAudioLanguage(joinFollowUpLanguages(normalized, tertiaryPreferredAudioLanguage))
+    }
+
+    fun setTertiaryPreferredAudioLanguage(language: String?) {
+        ensureLoaded()
+        val normalized = normalizeLanguageCode(language)
+        if (tertiaryPreferredAudioLanguage == normalized) return
+        tertiaryPreferredAudioLanguage = normalized
+        publish()
+        PlayerSettingsStorage.saveSecondaryPreferredAudioLanguage(joinFollowUpLanguages(secondaryPreferredAudioLanguage, normalized))
     }
 
     fun setPreferredSubtitleLanguage(language: String) {
@@ -816,7 +837,16 @@ object PlayerSettingsRepository {
         if (secondaryPreferredSubtitleLanguage == normalized) return
         secondaryPreferredSubtitleLanguage = normalized
         publish()
-        PlayerSettingsStorage.saveSecondaryPreferredSubtitleLanguage(normalized)
+        PlayerSettingsStorage.saveSecondaryPreferredSubtitleLanguage(joinFollowUpLanguages(normalized, tertiaryPreferredSubtitleLanguage))
+    }
+
+    fun setTertiaryPreferredSubtitleLanguage(language: String?) {
+        ensureLoaded()
+        val normalized = normalizeLanguageCode(language)
+        if (tertiaryPreferredSubtitleLanguage == normalized) return
+        tertiaryPreferredSubtitleLanguage = normalized
+        publish()
+        PlayerSettingsStorage.saveSecondaryPreferredSubtitleLanguage(joinFollowUpLanguages(secondaryPreferredSubtitleLanguage, normalized))
     }
 
     fun setSubtitleStyle(style: SubtitleStyleState) {
@@ -1556,8 +1586,10 @@ object PlayerSettingsRepository {
             externalPlayerId = externalPlayerId,
             preferredAudioLanguage = preferredAudioLanguage,
             secondaryPreferredAudioLanguage = secondaryPreferredAudioLanguage,
+            tertiaryPreferredAudioLanguage = tertiaryPreferredAudioLanguage,
             preferredSubtitleLanguage = preferredSubtitleLanguage,
             secondaryPreferredSubtitleLanguage = secondaryPreferredSubtitleLanguage,
+            tertiaryPreferredSubtitleLanguage = tertiaryPreferredSubtitleLanguage,
             subtitleStyle = subtitleStyle,
             streamReuseLastLinkEnabled = streamReuseLastLinkEnabled,
             streamReuseLastLinkCacheHours = streamReuseLastLinkCacheHours,

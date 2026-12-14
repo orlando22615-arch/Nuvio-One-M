@@ -39,6 +39,7 @@ internal fun PlaybackSubtitleSettings(
 ) {
     var showPreferredSubtitleDialog by remember { mutableStateOf(false) }
     var showSecondarySubtitleDialog by remember { mutableStateOf(false) }
+    var showTertiarySubtitleDialog by remember { mutableStateOf(false) }
     var showLibassRenderScaleDialog by remember { mutableStateOf(false) }
     var showLibassRenderModeDialog by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(if (isTablet) 18.dp else 12.dp)) {
@@ -66,6 +67,14 @@ internal fun PlaybackSubtitleSettings(
                     enabled = !settings.externalPlayerEnabled || settings.externalPlayerForwardSubtitles,
                     isTablet = isTablet,
                     onClick = { showSecondarySubtitleDialog = true },
+                )
+                SettingsGroupDivider(isTablet = isTablet)
+                SettingsNavigationRow(
+                    title = "Third preferred subtitle language",
+                    description = languageLabelForCode(settings.tertiaryPreferredSubtitleLanguage),
+                    enabled = !settings.externalPlayerEnabled || settings.externalPlayerForwardSubtitles,
+                    isTablet = isTablet,
+                    onClick = { showTertiarySubtitleDialog = true },
                 )
                 SettingsGroupDivider(isTablet = isTablet)
                 AutoSyncPlaybackSettingsRows(
@@ -209,6 +218,23 @@ internal fun PlaybackSubtitleSettings(
                 showPreferredSubtitleDialog = false
             },
             onDismiss = { showPreferredSubtitleDialog = false },
+        )
+    }
+
+    if (showTertiarySubtitleDialog) {
+        LanguageSelectionDialog(
+            title = "Third preferred subtitle language",
+            options = listOf(
+                LanguageSelectionOption(null, stringResource(Res.string.settings_playback_option_none)),
+            ) + AvailableLanguageOptions.map { option ->
+                LanguageSelectionOption(option.code, stringResource(option.labelRes))
+            },
+            selectedValue = settings.tertiaryPreferredSubtitleLanguage,
+            onSelect = { value ->
+                PlayerSettingsRepository.setTertiaryPreferredSubtitleLanguage(value)
+                showTertiarySubtitleDialog = false
+            },
+            onDismiss = { showTertiarySubtitleDialog = false },
         )
     }
 

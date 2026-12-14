@@ -278,6 +278,7 @@ internal fun PlayerScreenRuntime.BindPlayerRuntimeEffects() {
     val subtitlePreferenceKey = listOf(
         playerSettingsUiState.preferredSubtitleLanguage,
         playerSettingsUiState.secondaryPreferredSubtitleLanguage.orEmpty(),
+        playerSettingsUiState.tertiaryPreferredSubtitleLanguage.orEmpty(),
         subtitleStyle.useForcedSubtitles,
     ).joinToString("|")
     var lastSubtitlePreferenceKey by remember { mutableStateOf<String?>(null) }
@@ -297,7 +298,11 @@ internal fun PlayerScreenRuntime.BindPlayerRuntimeEffects() {
 
         controller.applySubtitlePreferences(
             preferredLanguage = playerSettingsUiState.preferredSubtitleLanguage,
-            secondaryPreferredLanguage = playerSettingsUiState.secondaryPreferredSubtitleLanguage,
+            // mpv takes a list ("pt,en"): the second and third choice in order
+            secondaryPreferredLanguage = joinFollowUpLanguages(
+                playerSettingsUiState.secondaryPreferredSubtitleLanguage,
+                playerSettingsUiState.tertiaryPreferredSubtitleLanguage,
+            )?.trimStart(','),
             useForcedSubtitles = subtitleStyle.useForcedSubtitles,
             autoSelectionApplied = preferredSubtitleSelectionApplied,
             hasActiveSubtitle = selectedSubtitleIndex >= 0 || selectedAddonSubtitleId != null,

@@ -408,6 +408,11 @@ fun LiveTvSettingsContent() {
                 "Show On Demand titles you started.",
                 settings.onDemandHomeRowEnabled,
             ) { v -> change { it.copy(onDemandHomeRowEnabled = v) } }
+            SwitchRow(
+                "On Demand categories on Home and in Discover",
+                "Your VOD categories (Live TV > VOD, the ones you didn't hide) as rows below the others on Home, and as catalogs in Search > Discover.",
+                settings.vodCatalogsOnHome,
+            ) { v -> change { it.copy(vodCatalogsOnHome = v) } }
 
             }
             SettingsBlock(stringResource(Res.string.live_tv_ui_sync_with_your_nuvio_account), isTablet) {

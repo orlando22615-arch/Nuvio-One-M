@@ -22,6 +22,7 @@ private fun PlayerScreenRuntime.pickAutoShowSubtitleTrackIndex(): Int? {
             preferredSubtitleLanguage = playerSettingsUiState.preferredSubtitleLanguage,
             secondaryPreferredSubtitleLanguage = playerSettingsUiState.secondaryPreferredSubtitleLanguage,
             deviceLanguages = DeviceLanguagePreferences.preferredLanguageCodes(),
+            tertiaryPreferredSubtitleLanguage = playerSettingsUiState.tertiaryPreferredSubtitleLanguage,
         )
     }
     targets.forEach { target ->

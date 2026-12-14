@@ -73,10 +73,11 @@ internal fun buildSubtitleLanguageItems(
         counts[key] = (counts[key] ?: 0) + 1
     }
 
-    val preferredOrder = listOfNotNull(
-        preferredLanguage.toPreferredSubtitleKey(),
-        secondaryPreferredLanguage.toPreferredSubtitleKey(),
-    ).distinct()
+    // the second choice may carry a third one ("pt,en")
+    val preferredOrder = (
+        listOfNotNull(preferredLanguage.toPreferredSubtitleKey()) +
+            secondaryPreferredLanguage.orEmpty().split(',').mapNotNull { it.trim().ifEmpty { null }.toPreferredSubtitleKey() }
+        ).distinct()
     val preferredKeys = preferredOrder.toSet()
     val visibleEntries = counts.entries.filter { entry ->
         !showOnlyPreferredLanguages || entry.key in preferredKeys || entry.key == selectedLanguageKey

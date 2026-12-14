@@ -28,6 +28,7 @@ internal fun PlaybackAudioSettings(
 ) {
     var showPreferredAudioDialog by remember { mutableStateOf(false) }
     var showSecondaryAudioDialog by remember { mutableStateOf(false) }
+    var showTertiaryAudioDialog by remember { mutableStateOf(false) }
     var showIosAudioOutputDialog by remember { mutableStateOf(false) }
     var showDownmixChannelsDialog by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(if (isTablet) 18.dp else 12.dp)) {
@@ -55,6 +56,14 @@ internal fun PlaybackAudioSettings(
                     enabled = !settings.externalPlayerEnabled,
                     isTablet = isTablet,
                     onClick = { showSecondaryAudioDialog = true },
+                )
+                SettingsGroupDivider(isTablet = isTablet)
+                SettingsNavigationRow(
+                    title = "Third preferred audio language",
+                    description = languageLabelForCode(settings.tertiaryPreferredAudioLanguage),
+                    enabled = !settings.externalPlayerEnabled,
+                    isTablet = isTablet,
+                    onClick = { showTertiaryAudioDialog = true },
                 )
                 SettingsGroupDivider(isTablet = isTablet)
                 SettingsSwitchRow(
@@ -168,6 +177,23 @@ internal fun PlaybackAudioSettings(
                 showPreferredAudioDialog = false
             },
             onDismiss = { showPreferredAudioDialog = false },
+        )
+    }
+
+    if (showTertiaryAudioDialog) {
+        LanguageSelectionDialog(
+            title = "Third preferred audio language",
+            options = listOf(
+                LanguageSelectionOption(null, stringResource(Res.string.settings_playback_option_none)),
+            ) + AvailableLanguageOptions.map { option ->
+                LanguageSelectionOption(option.code, stringResource(option.labelRes))
+            },
+            selectedValue = settings.tertiaryPreferredAudioLanguage,
+            onSelect = { value ->
+                PlayerSettingsRepository.setTertiaryPreferredAudioLanguage(value)
+                showTertiaryAudioDialog = false
+            },
+            onDismiss = { showTertiaryAudioDialog = false },
         )
     }
 

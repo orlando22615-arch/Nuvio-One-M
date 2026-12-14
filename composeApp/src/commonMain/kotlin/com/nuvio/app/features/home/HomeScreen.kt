@@ -915,6 +915,8 @@ fun HomeScreen(
     val sectionsMap = remember(homeUiState.sections) {
         homeUiState.sections.associateBy(HomeCatalogSection::key)
     }
+    // Your provider's On Demand categories (NL | NETFLIX, NL | VIDEOLAND ...), below the other rows.
+    val vodSections = com.nuvio.app.features.livetv.LiveTvHost.vodHomeSections?.invoke().orEmpty()
     val enabledHomeItems = remember(homeSettingsUiState.items) {
         homeSettingsUiState.items.filter { it.enabled }
     }
@@ -1245,6 +1247,21 @@ fun HomeScreen(
                                         )
                                     }
                                 }
+                            }
+                        }
+                        vodSections.forEach { section ->
+                            item(key = "home_${section.key}") {
+                                HomeCatalogRowSection(
+                                    section = section,
+                                    entries = section.items,
+                                    modifier = Modifier.padding(bottom = 12.dp),
+                                    sectionPadding = homeSectionPadding,
+                                    onViewAllClick = null,
+                                    watchedKeys = watchedUiState.watchedKeys,
+                                    fullyWatchedSeriesKeys = fullyWatchedSeriesKeys,
+                                    onPosterClick = onPosterClick,
+                                    onPosterLongClick = onPosterLongClick,
+                                )
                             }
                         }
                     }

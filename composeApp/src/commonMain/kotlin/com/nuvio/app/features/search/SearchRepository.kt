@@ -246,7 +246,19 @@ object SearchRepository {
         val addonManifestErrorMessage = enabledAddons.firstEnabledManifestError()
         val activeAddons = enabledAddons.filter { it.manifest != null }
         val serverLibraries = ServerCatalog.titleLibraries()
-        if (activeAddons.isEmpty() && serverLibraries.isEmpty()) {
+        // Your provider's On Demand categories (Live TV > VOD), as catalogs of their own
+        val vodSources = com.nuvio.app.features.livetv.LiveTvHost.vodDiscoverCatalogs?.invoke().orEmpty().map { (key, type, name) ->
+            DiscoverCatalogOption(
+                key = key,
+                addonName = "IPTV",
+                manifestUrl = "",
+                type = type,
+                catalogId = key,
+                catalogName = name,
+                supportsPagination = true,
+            )
+        }
+        if (activeAddons.isEmpty() && serverLibraries.isEmpty() && vodSources.isEmpty()) {
             activeDiscoverJob?.cancel()
             discoverSources = emptyList()
             lastDiscoverRequestKey = null
@@ -274,7 +286,7 @@ object SearchRepository {
                 supportsPagination = true,
                 server = ref.target,
             )
-        }
+        } + vodSources
         val current = _discoverUiState.value
         val hideUnreleasedContent = HomeCatalogSettingsRepository.snapshot().hideUnreleasedContent
         val requestKey = DiscoverRequestKey(
@@ -517,7 +529,9 @@ object SearchRepository {
         val current = _discoverUiState.value
         val selectedCatalog = current.selectedCatalog ?: return
         val requestedSkip = if (reset) 0 else current.nextSkip ?: return
-        val requestUrl = if (selectedCatalog.server != null) {
+        val vodPage = com.nuvio.app.features.livetv.LiveTvHost.vodDiscoverPage
+            .takeIf { selectedCatalog.manifestUrl.isEmpty() && selectedCatalog.key.startsWith("vod:") }
+        val requestUrl = if (selectedCatalog.server != null || vodPage != null) {
             selectedCatalog.key
         } else {
             buildCatalogUrl(
@@ -548,7 +562,9 @@ object SearchRepository {
         activeDiscoverJob = scope.launch {
             runCatching {
                 val server = selectedCatalog.server
-                if (server != null) {
+                if (vodPage != null) {
+                    vodPage(selectedCatalog.key, requestedSkip)
+                } else if (server != null) {
                     ServerCatalog.page(server, skip = requestedSkip)
                 } else {
                     fetchCatalogPage(

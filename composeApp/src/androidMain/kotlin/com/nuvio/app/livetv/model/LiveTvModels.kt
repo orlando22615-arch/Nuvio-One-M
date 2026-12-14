@@ -377,6 +377,8 @@ data class LiveTvSettings(
     val onDemandInSidebar: Boolean = true,
     /** Show On Demand titles you started in the Home screen's Continue watching row. */
     val onDemandHomeRowEnabled: Boolean = true,
+    /** Your On Demand categories (Live TV > VOD, the ones not hidden) as Home rows and in Search > Discover. */
+    val vodCatalogsOnHome: Boolean = true,
     /** Recordings in the side menu (once anything is recorded or set to record). */
     val recordingsInSidebar: Boolean = true,
     /**

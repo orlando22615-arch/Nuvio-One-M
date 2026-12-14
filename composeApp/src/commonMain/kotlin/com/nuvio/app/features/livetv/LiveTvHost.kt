@@ -43,6 +43,15 @@ val LocalLiveTvGoLive = androidx.compose.runtime.compositionLocalOf<(() -> Unit)
 val LocalLiveTvPlayerAction = androidx.compose.runtime.compositionLocalOf<LiveTvPlayerAction?> { null }
 
 object LiveTvHost {
+    /** Your provider's On Demand categories as Home rows (below the add-on rows). Android only. */
+    var vodHomeSections: (@Composable () -> List<com.nuvio.app.features.home.HomeCatalogSection>)? = null
+
+    /** The same categories as Search > Discover catalogs: key, type ("movie"/"series"), name. */
+    var vodDiscoverCatalogs: (() -> List<Triple<String, String, String>>)? = null
+
+    /** One page of such a catalog. */
+    var vodDiscoverPage: (suspend (key: String, skip: Int) -> com.nuvio.app.features.catalog.CatalogPage)? = null
+
     /** Replaces the player with another channel. Set by the app shell, which owns navigation. */
     var openChannel: ((LiveTvPlayRequest) -> Unit)? = null
 

@@ -165,7 +165,10 @@ internal fun PlayerScreenModalHosts(
         selectedAddonSubtitleId = selectedAddonSubtitleId,
         isLoadingAddonSubtitles = isLoadingAddonSubtitles,
         preferredSubtitleLanguage = playerSettings.preferredSubtitleLanguage,
-        secondaryPreferredSubtitleLanguage = playerSettings.secondaryPreferredSubtitleLanguage,
+        secondaryPreferredSubtitleLanguage = joinFollowUpLanguages(
+            playerSettings.secondaryPreferredSubtitleLanguage,
+            playerSettings.tertiaryPreferredSubtitleLanguage,
+        )?.trimStart(','),
         subtitleStyle = subtitleStyle,
         subtitleDelayMs = subtitleDelayMs,
         selectedAddonSubtitle = selectedAddonSubtitle,
