@@ -366,6 +366,7 @@ object CastController {
                 .build()
         }
         val activeSubtitle = req.subtitles.indexOfFirst { it.url == req.subtitleUrl }.takeIf { it >= 0 && subtitleTracks.isNotEmpty() }
+        Log.i(TAG, "Subtitles: ${req.subtitles.size} from the phone, ${subtitleTracks.size} sent, active=$activeSubtitle")
         val info = MediaInfo.Builder(castUrl)
             .setStreamType(if (req.live) MediaInfo.STREAM_TYPE_LIVE else MediaInfo.STREAM_TYPE_BUFFERED)
             .setContentType(mime)

@@ -25,6 +25,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -34,12 +36,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
-/** Drawn over the picture while casting: where it's playing, and the basic controls. */
+/** Drawn over the picture while casting: where it's playing, and the basic controls. Scrolls when the screen is low. */
 @Composable
 fun CastOverlay(ui: CastUi, title: String, live: Boolean, onChangeSource: (() -> Unit)? = null, modifier: Modifier = Modifier) {
     var scrub by remember { mutableStateOf<Float?>(null) }
     Box(modifier.fillMaxSize().background(Color(0xF2000000)), contentAlignment = Alignment.Center) {
-        Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Icon(Icons.Rounded.Cast, null, tint = Color.White, modifier = Modifier.size(44.dp))
             Text("Casting to ${ui.deviceName}", color = Color.White, style = androidx.compose.material3.MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
             Text(title, color = Color(0xFFB0B0B8), maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
@@ -58,14 +60,6 @@ fun CastOverlay(ui: CastUi, title: String, live: Boolean, onChangeSource: (() ->
                 if (!live) RoundButton(Icons.Rounded.Replay10) { CastHost.seekTo?.invoke((ui.positionMs - 10_000L).coerceAtLeast(0L)) }
                 RoundButton(if (ui.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, big = true) { CastHost.togglePlayback?.invoke() }
                 if (!live) RoundButton(Icons.Rounded.Forward10) { CastHost.seekTo?.invoke(ui.positionMs + 10_000L) }
-            }
-            // Sound: the device's volume, mute, and its sound tracks (a stream's other languages or formats).
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                TextButton(onClick = { CastHost.setMuted?.invoke(!ui.muted) }) { Text(if (ui.muted) "Unmute" else "Mute", color = Color.White) }
-                Slider(
-                    value = ui.volume.coerceIn(0f, 1f), onValueChange = { CastHost.setVolume?.invoke(it) },
-                    modifier = Modifier.weight(1f),
-                )
             }
             // Sound track and subtitles on the device, each in a list to pick from.
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -86,6 +80,14 @@ fun CastOverlay(ui: CastUi, title: String, live: Boolean, onChangeSource: (() ->
                         offOption = true,
                     ) { id -> CastHost.selectSubtitle?.invoke(id) }
                 }
+            }
+            // Sound: the device's volume, mute, and its sound tracks (a stream's other languages or formats).
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                TextButton(onClick = { CastHost.setMuted?.invoke(!ui.muted) }) { Text(if (ui.muted) "Unmute" else "Mute", color = Color.White) }
+                Slider(
+                    value = ui.volume.coerceIn(0f, 1f), onValueChange = { CastHost.setVolume?.invoke(it) },
+                    modifier = Modifier.weight(1f),
+                )
             }
             // When the phone makes the sound, it can be moved against the picture if they don't quite match.
             ui.audioOffsetMs?.let { offset ->

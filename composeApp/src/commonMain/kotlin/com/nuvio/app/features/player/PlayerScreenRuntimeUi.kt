@@ -560,7 +560,7 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
                     onChangeSource = if (activeVideoId != null && !com.nuvio.app.features.livetv.isUntrackedContent(contentType ?: parentMetaType)) {
                         { openSourcesPanel() }
                     } else null,
-                    modifier = Modifier.padding(vertical = 110.dp),
+                    modifier = Modifier.padding(vertical = 64.dp),
                 )
             }
             if (showLiveTvPanel && (contentType ?: parentMetaType).equals("livetv", ignoreCase = true)) {
