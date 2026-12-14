@@ -106,6 +106,9 @@ internal class VodRemux private constructor(
     private val textLock = Any()
     private var textReader: TextReader? = null
     private var textSelected = -1
+    /** What the last read covered: a long silence is searched once, not again for every segment in it. */
+    private class TextSpan(val track: Int, val fromUs: Long, val untilUs: Long, val samples: List<VodSegmenter.Sample>)
+    private var lastTexts: TextSpan? = null
 
     /**
      * The samples of subtitle [track] from the one at or before [fromUs] up to the first at or after [toUs] (which
@@ -113,6 +116,7 @@ internal class VodRemux private constructor(
      */
     private fun readTexts(track: Int, fromUs: Long, toUs: Long): List<VodSegmenter.Sample> = synchronized(textLock) {
         check(!released) { "Casting ended" }
+        lastTexts?.takeIf { it.track == track && fromUs >= it.fromUs && toUs <= it.untilUs }?.let { return@synchronized it.samples }
         val started = System.currentTimeMillis()
         val reader = textReader ?: openTextReader!!().also { textReader = it }
         if (textSelected != track) {
@@ -123,6 +127,7 @@ internal class VodRemux private constructor(
         reader.seekTo(fromUs.coerceAtLeast(0L))
         val buffer = ByteBuffer.allocateDirect(64 * 1024)
         val out = ArrayList<VodSegmenter.Sample>()
+        var untilUs = maxOf(toUs, fromUs + 60_000_000L) // no later line: the end of the film, or the link failed, so look again in a minute
         while (true) {
             val time = reader.sampleTime
             if (time < 0 || reader.sampleTrack < 0) break
@@ -135,9 +140,10 @@ internal class VodRemux private constructor(
                 out += VodSegmenter.Sample(false, time, true, data, text = track)
             }
             reader.advance()
-            if (time >= toUs) break
+            if (time >= toUs) { untilUs = time; break }
         }
         val took = System.currentTimeMillis() - started
+        lastTexts = TextSpan(track, fromUs, untilUs, out)
         if (took > 1000) Log.i(TAG, "VOD subtitles $track for ${fromUs / 1_000_000}-${toUs / 1_000_000} s: ${out.size} lines in $took ms")
         out
     }
