@@ -116,8 +116,8 @@ internal class VodRemux private constructor(
         val started = System.currentTimeMillis()
         val reader = textReader ?: openTextReader!!().also { textReader = it }
         if (textSelected != track) {
-            if (textSelected >= 0) reader.unselectTrack(textSelected)
-            reader.selectTrack(track)
+            if (textSelected >= 0) reader.unselect(textSelected)
+            reader.select(track)
             textSelected = track
         }
         reader.seekTo(fromUs.coerceAtLeast(0L))

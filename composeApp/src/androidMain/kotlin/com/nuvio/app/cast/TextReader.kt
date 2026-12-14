@@ -74,7 +74,7 @@ internal interface TextReader {
 
         /** A Media3 cues sample as plain text and its length in µs, or null. */
         fun media3Cues(timeUs: Long, data: ByteArray): Pair<String, Long>? = runCatching {
-            val cues = androidx.media3.extractor.text.CueDecoder().decode(timeUs, data)
+            val cues = androidx.media3.extractor.text.CueDecoder().decode(timeUs, data, 0, data.size)
             val text = cues.cues.mapNotNull { it.text?.toString()?.takeIf { t -> t.isNotBlank() } }.joinToString("\n")
             text.takeIf { it.isNotBlank() }?.let { it to cues.durationUs }
         }.getOrNull()
