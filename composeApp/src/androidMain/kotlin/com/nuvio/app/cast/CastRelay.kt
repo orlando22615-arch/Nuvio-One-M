@@ -252,7 +252,7 @@ object CastRelay {
 
     /** Shares a film or episode as an HLS stream the phone makes itself; returns its playlist's address. */
     @Synchronized
-    fun shareVod(remux: VodRemux): String? {
+    internal fun shareVod(remux: VodRemux): String? {
         val address = lanAddress() ?: return null
         val socket = ensureServer(address)
         val key = java.util.UUID.randomUUID().toString().replace("-", "").take(16)
