@@ -246,8 +246,22 @@ object CastRelay {
     @Synchronized
     fun stop() {
         releaseSessions()
+        subtitles.clear()
         runCatching { server?.close() }
         server = null
+    }
+
+    /** Subtitle files shared with the Cast device: key -> (link, the provider's headers). Kept until casting ends. */
+    private val subtitles = ConcurrentHashMap<String, Pair<String, Map<String, String>>>()
+
+    /** Shares a subtitle file as WebVTT (what a Cast device reads); returns its address, or null off Wi-Fi. */
+    @Synchronized
+    fun shareSubtitle(url: String, requestHeaders: Map<String, String>): String? {
+        val address = lanAddress() ?: return null
+        val socket = ensureServer(address)
+        val key = java.util.UUID.randomUUID().toString().replace("-", "").take(16)
+        subtitles[key] = url to requestHeaders
+        return "http://${host}:${socket.localPort}/t/$key.vtt"
     }
 
     /** Shares a film or episode as an HLS stream the phone makes itself; returns its playlist's address. */
@@ -304,6 +318,16 @@ object CastRelay {
         }
         val out = c.getOutputStream()
         if (request.startsWith("OPTIONS")) return@use simple(out, "204 No Content")
+        Regex("""^(GET|HEAD) /t/([0-9a-f]+)\.vtt[ ?]""").find(request)?.let { t ->
+            val (url, subtitleHeaders) = subtitles[t.groupValues[2]] ?: return@use simple(out, "404 Not Found")
+            val vtt = runCatching {
+                http.newCall(upstreamRequest(url, userAgentOf(subtitleHeaders), subtitleHeaders)).execute().use { r ->
+                    if (r.isSuccessful) r.body?.bytes()?.let { SubtitleVtt.convert(it) } else null
+                }
+            }.onFailure { Log.w(TAG, "Subtitle failed: ${it.message}") }.getOrNull()
+                ?: return@use simple(out, "404 Not Found")
+            return@use simple(out, "200 OK", "text/vtt; charset=utf-8", vtt.takeUnless { t.groupValues[1] == "HEAD" })
+        }
         Regex("""^(GET|HEAD) /c/([0-9a-f]+)/(vod\.m3u8|v/(\d+)\.ts)[ ?]""").find(request)?.let { v ->
             val remux = sessions[v.groupValues[2]]?.vod ?: return@use simple(out, "404 Not Found")
             val head = v.groupValues[1] == "HEAD"

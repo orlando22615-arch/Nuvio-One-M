@@ -81,14 +81,60 @@ object CastController {
             else ctx.sessionManager.endCurrentSession(true)
         }
         CastHost.selectAudio = { id ->
+            val remux = currentRemux
+            if (remux != null && id >= REMUX_AUDIO_BASE) switchRemuxAudio(ctx, (id - REMUX_AUDIO_BASE).toInt())
+            else selectDeviceAudio(ctx, id)
+        }
+        CastHost.selectSubtitle = { id ->
+            val rmc = client(ctx)
+            val tracks = rmc?.mediaInfo?.mediaTracks.orEmpty()
+            val keep = rmc?.mediaStatus?.activeTrackIds?.toList().orEmpty()
+                .filter { activeId -> tracks.none { it.id == activeId && it.type == com.google.android.gms.cast.MediaTrack.TYPE_TEXT } }
+            rmc?.setActiveMediaTracks((keep + listOfNotNull(id)).toLongArray())
+        }
+        CastHost.shiftAudio = { delta ->
+            StereoAudio.offsetMs = (StereoAudio.offsetMs + delta).coerceIn(-2_000, 2_000)
+            CastHost.ui.value = CastHost.ui.value?.copy(audioOffsetMs = StereoAudio.offsetMs)
+        }
+        CastHost.setVolume = { v -> runCatching { ctx.sessionManager.currentCastSession?.volume = v.toDouble().coerceIn(0.0, 1.0) } }
+        CastHost.setMuted = { m -> runCatching { ctx.sessionManager.currentCastSession?.isMute = m } }
+    }
+
+    private const val REMUX_AUDIO_BASE = 1_000L
+    private const val SUBTITLE_ID_BASE = 2_000L
+
+    /** The film or episode the phone is turning into HLS for the device, and what was last sent. */
+    @Volatile private var currentRemux: VodRemux? = null
+    @Volatile private var lastRequest: CastLoad? = null
+    @Volatile private var languageApplied = false
+
+    private fun selectDeviceAudio(ctx: CastContext, id: Long) {
+        run {
             val rmc = client(ctx)
             val tracks = rmc?.mediaInfo?.mediaTracks.orEmpty()
             val current = rmc?.mediaStatus?.activeTrackIds?.toList().orEmpty()
             val keep = current.filter { activeId -> tracks.none { it.id == activeId && it.type == com.google.android.gms.cast.MediaTrack.TYPE_AUDIO } }
             rmc?.setActiveMediaTracks((keep + id).toLongArray())
         }
-        CastHost.setVolume = { v -> runCatching { ctx.sessionManager.currentCastSession?.volume = v.toDouble().coerceIn(0.0, 1.0) } }
-        CastHost.setMuted = { m -> runCatching { ctx.sessionManager.currentCastSession?.isMute = m } }
+    }
+
+    /** Another sound track of a film or episode the phone is remaking: remake it with that track, from where it is. */
+    private fun switchRemuxAudio(ctx: CastContext, track: Int) {
+        val req = lastRequest ?: return
+        val position = client(ctx)?.approximateStreamPosition ?: req.positionMs
+        CastHost.ui.value = CastHost.ui.value?.copy(message = "Switching the sound…")
+        worker.execute {
+            val mime = mimeFor(req.url, req.live, req.filename)
+            val remux = runCatching { VodRemux.open(playableSource(req.url), req.headers, mime, forcedTrack = track) }.getOrNull()
+            val url = remux?.let { CastRelay.shareVod(it) }
+            if (remux == null || url == null) {
+                remux?.release()
+                CastHost.ui.value = CastHost.ui.value?.copy(message = "Couldn't switch the sound.")
+                return@execute
+            }
+            currentRemux = remux
+            mainThread.post { sendToDevice(ctx, req.copy(positionMs = position), url, "application/x-mpegURL") }
+        }
     }
 
     private fun showDialog(ctx: CastContext) {
@@ -219,16 +265,19 @@ object CastController {
      */
     private fun googleCastSourceFor(req: CastLoad): Pair<String, String> {
         stereoRelay = false
+        currentRemux = null
+        StereoAudio.transcoding = false
         if (!req.live) {
             val mime = mimeFor(req.url, req.live, req.filename)
             // A film or episode the receiver can't play as it is (Dolby or 5.1 sound, or MKV): the phone makes HLS of it.
             if (mime == "video/x-matroska" || mime == "video/mp4") {
                 val source = playableSource(req.url)
                 if ("/yt/" !in source) {
-                    VodRemux.open(source, req.headers, mime)?.let { remux ->
+                    VodRemux.open(source, req.headers, mime, req.audioLanguage, req.audioPosition)?.let { remux ->
                         val shared = CastRelay.shareVod(remux)
                         if (shared != null) {
                             stereoRelay = true
+                            currentRemux = remux
                             return shared to "application/x-mpegURL"
                         }
                         remux.release()
@@ -278,6 +327,8 @@ object CastController {
 
     private fun send(ctx: CastContext, req: CastLoad): Boolean {
         if (client(ctx) == null) return false
+        lastRequest = req
+        languageApplied = false
         // Working out the link may ask the provider first, so it runs off the main thread; the device is told on it.
         worker.execute {
             val (castUrl, mime) = runCatching { googleCastSourceFor(req) }
@@ -303,16 +354,30 @@ object CastController {
             req.subtitle?.let { putString(MediaMetadata.KEY_SUBTITLE, it) }
             req.poster?.takeIf { it.startsWith("http") }?.let { addImage(WebImage(Uri.parse(it))) }
         }
+        // The phone's add-on subtitles, as WebVTT through the phone (the device reads no SRT); the one on there is on here.
+        val subtitleTracks = if (req.live) emptyList() else req.subtitles.mapIndexedNotNull { i, sub ->
+            val shared = CastRelay.shareSubtitle(sub.url, emptyMap()) ?: return@mapIndexedNotNull null
+            com.google.android.gms.cast.MediaTrack.Builder(SUBTITLE_ID_BASE + i, com.google.android.gms.cast.MediaTrack.TYPE_TEXT)
+                .setContentId(shared)
+                .setContentType("text/vtt")
+                .setSubtype(com.google.android.gms.cast.MediaTrack.SUBTYPE_SUBTITLES)
+                .setName(sub.label)
+                .apply { sub.language?.takeIf { it.isNotBlank() }?.let { setLanguage(it) } }
+                .build()
+        }
+        val activeSubtitle = req.subtitles.indexOfFirst { it.url == req.subtitleUrl }.takeIf { it >= 0 && subtitleTracks.isNotEmpty() }
         val info = MediaInfo.Builder(castUrl)
             .setStreamType(if (req.live) MediaInfo.STREAM_TYPE_LIVE else MediaInfo.STREAM_TYPE_BUFFERED)
             .setContentType(mime)
             .setMetadata(meta)
+            .apply { if (subtitleTracks.isNotEmpty()) setMediaTracks(subtitleTracks) }
             .build()
         rmc.load(
             MediaLoadRequestData.Builder()
                 .setMediaInfo(info)
                 .setAutoplay(true)
                 .setCurrentTime(if (req.live) 0L else req.positionMs.coerceAtLeast(0L))
+                .apply { activeSubtitle?.let { setActiveTrackIds(longArrayOf(SUBTITLE_ID_BASE + it)) } }
                 .build()
         ).setResultCallback { r ->
             val ok = r.status.isSuccess
@@ -358,8 +423,23 @@ object CastController {
         CastHost.lastPositionMs = progress
         val status = rmc.mediaStatus
         val tracks = rmc.mediaInfo?.mediaTracks.orEmpty().filter { it.type == com.google.android.gms.cast.MediaTrack.TYPE_AUDIO }
-        val named = tracks.mapIndexed { i, t -> t.id to (t.name?.takeIf { n -> n.isNotBlank() } ?: t.language?.takeIf { l -> l.isNotBlank() } ?: "Track ${i + 1}") }
-        val active = status?.activeTrackIds?.toList()?.firstOrNull { id -> tracks.any { it.id == id } }
+        val remux = currentRemux
+        // A remade film's sound tracks are the phone's to switch; otherwise they're the device's.
+        val named = remux?.audioChoices?.map { (track, label) -> (REMUX_AUDIO_BASE + track) to label }
+            ?: tracks.mapIndexed { i, t -> t.id to (t.name?.takeIf { n -> n.isNotBlank() } ?: t.language?.takeIf { l -> l.isNotBlank() } ?: "Track ${i + 1}") }
+        val active = if (remux != null) REMUX_AUDIO_BASE + remux.audioTrack
+            else status?.activeTrackIds?.toList()?.firstOrNull { id -> tracks.any { it.id == id } }
+        // The sound language chosen on the phone, on the device too (once, so a choice made here stays).
+        if (remux == null && !languageApplied && tracks.isNotEmpty() && status != null) {
+            languageApplied = true
+            val wanted = VodRemux.normalizeLanguage(lastRequest?.audioLanguage)
+            tracks.firstOrNull { wanted != null && VodRemux.normalizeLanguage(it.language) == wanted }
+                ?.takeIf { it.id != active }
+                ?.let { CastHost.selectAudio?.invoke(it.id) }
+        }
+        val textTracks = rmc.mediaInfo?.mediaTracks.orEmpty().filter { it.type == com.google.android.gms.cast.MediaTrack.TYPE_TEXT }
+        val subtitles = textTracks.map { it.id to (it.name?.takeIf { n -> n.isNotBlank() } ?: it.language ?: "Subtitles") }
+        val activeSubtitle = status?.activeTrackIds?.toList()?.firstOrNull { id -> textTracks.any { it.id == id } }
         val session = context?.sessionManager?.currentCastSession
         if (status != null && status.playerState != lastState) {
             lastState = status.playerState
@@ -369,6 +449,8 @@ object CastController {
         CastHost.ui.value = old.copy(
             deviceName = name, playing = rmc.isPlaying, positionMs = progress, durationMs = duration.coerceAtLeast(0L),
             audioTracks = named, activeAudio = active,
+            subtitleTracks = subtitles, activeSubtitle = activeSubtitle,
+            audioOffsetMs = if (StereoAudio.transcoding) StereoAudio.offsetMs else null,
             volume = session?.volume?.toFloat() ?: old.volume, muted = session?.isMute ?: old.muted,
         )
     }
@@ -377,6 +459,7 @@ object CastController {
         override fun onSessionStarted(session: CastSession, sessionId: String) = attach(session)
         override fun onSessionResumed(session: CastSession, wasSuspended: Boolean) = attach(session)
         override fun onSessionEnded(session: CastSession, error: Int) {
+            currentRemux = null
             if (!DlnaCastController.isActive()) { CastHost.ui.value = null; CastRelay.stop() }
         }
         override fun onSessionStarting(session: CastSession) {}

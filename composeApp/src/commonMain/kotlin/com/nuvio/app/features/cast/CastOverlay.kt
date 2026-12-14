@@ -67,18 +67,67 @@ fun CastOverlay(ui: CastUi, title: String, live: Boolean, onChangeSource: (() ->
                     modifier = Modifier.weight(1f),
                 )
             }
-            if (ui.audioTracks.size > 1) {
-                Text("Sound", color = Color(0xFFB0B0B8), style = androidx.compose.material3.MaterialTheme.typography.labelMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    ui.audioTracks.take(4).forEach { (id, name) ->
-                        TextButton(onClick = { CastHost.selectAudio?.invoke(id) }) {
-                            Text(name, color = if (id == ui.activeAudio) Color(0xFFE53935) else Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
+            // Sound track and subtitles on the device, each in a list to pick from.
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (ui.audioTracks.size > 1) {
+                    TrackPicker(
+                        label = "Sound",
+                        current = ui.audioTracks.firstOrNull { it.first == ui.activeAudio }?.second ?: "Choose",
+                        choices = ui.audioTracks,
+                        active = ui.activeAudio,
+                    ) { id -> id?.let { CastHost.selectAudio?.invoke(it) } }
+                }
+                if (ui.subtitleTracks.isNotEmpty()) {
+                    TrackPicker(
+                        label = "Subtitles",
+                        current = ui.subtitleTracks.firstOrNull { it.first == ui.activeSubtitle }?.second ?: "Off",
+                        choices = ui.subtitleTracks,
+                        active = ui.activeSubtitle,
+                        offOption = true,
+                    ) { id -> CastHost.selectSubtitle?.invoke(id) }
+                }
+            }
+            // When the phone makes the sound, it can be moved against the picture if they don't quite match.
+            ui.audioOffsetMs?.let { offset ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { CastHost.shiftAudio?.invoke(-50) }) { Text("Sound earlier", color = Color.White) }
+                    Text((if (offset > 0) "+" else "") + "$offset ms", color = Color(0xFFB0B0B8))
+                    TextButton(onClick = { CastHost.shiftAudio?.invoke(50) }) { Text("Sound later", color = Color.White) }
                 }
             }
             if (onChangeSource != null) TextButton(onClick = onChangeSource) { Text("No sound? Choose another source", color = Color(0xFFFFB74D)) }
             TextButton(onClick = { CastHost.stop?.invoke() }) { Text("Stop casting") }
+        }
+    }
+}
+
+@Composable
+private fun TrackPicker(
+    label: String,
+    current: String,
+    choices: List<Pair<Long, String>>,
+    active: Long?,
+    offOption: Boolean = false,
+    onPick: (Long?) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { open = true }) {
+            Text("$label: $current", color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        androidx.compose.material3.DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            if (offOption) {
+                androidx.compose.material3.DropdownMenuItem(
+                    text = { Text("Off", color = if (active == null) Color(0xFFE53935) else Color.Unspecified) },
+                    onClick = { open = false; onPick(null) },
+                )
+            }
+            choices.forEach { (id, name) ->
+                androidx.compose.material3.DropdownMenuItem(
+                    text = { Text(name, color = if (id == active) Color(0xFFE53935) else Color.Unspecified, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    onClick = { open = false; onPick(id) },
+                )
+            }
         }
     }
 }

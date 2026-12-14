@@ -15,6 +15,9 @@ internal class VodRemux private constructor(
     private val extractor: MediaExtractor,
     private val segmenter: VodSegmenter,
     private val description: String,
+    /** The sound tracks it can carry (track number, name), and the one it carries. */
+    val audioChoices: List<Pair<Int, String>>,
+    val audioTrack: Int,
 ) {
     private val stereo = StereoAudio()
     @Volatile private var released = false
@@ -43,20 +46,44 @@ internal class VodRemux private constructor(
     companion object {
         private const val TAG = "NuvioCast"
 
+        /** A language as ISO 639-2/T ("nl", "dut", "nld" all become "nld"), or null when there's none. */
+        fun normalizeLanguage(language: String?): String? {
+            val code = language?.trim()?.lowercase()?.substringBefore('-')?.substringBefore('_')?.takeIf { it.isNotBlank() && it != "und" }
+                ?: return null
+            val bibliographic = mapOf(
+                "dut" to "nld", "ger" to "deu", "fre" to "fra", "chi" to "zho", "cze" to "ces", "gre" to "ell",
+                "per" to "fas", "rum" to "ron", "slo" to "slk", "alb" to "sqi", "arm" to "hye", "baq" to "eus",
+                "bur" to "mya", "geo" to "kat", "ice" to "isl", "mac" to "mkd", "mao" to "mri", "may" to "msa", "wel" to "cym",
+            )
+            bibliographic[code]?.let { return it }
+            if (code.length == 3) return code
+            return runCatching { java.util.Locale(code).isO3Language }.getOrNull()?.takeIf { it.isNotBlank() } ?: code
+        }
+
         /**
          * Opens [url] (with the provider's [headers]) and returns a remux when the Cast device needs one and it can
          * be made: H.264 or HEVC picture and AAC, AC-3 or E-AC-3 sound. Null otherwise, so the file is sent as before.
          * Runs off the main thread: it reads the start of the file.
          */
-        fun open(url: String, headers: Map<String, String>, containerMime: String): VodRemux? {
+        fun open(
+            url: String,
+            headers: Map<String, String>,
+            containerMime: String,
+            /** The sound chosen on the phone: its language, and where it is among the file's sound tracks. */
+            preferredLanguage: String? = null,
+            preferredPosition: Int = -1,
+            /** A track picked on the cast screen, which wins over the above. */
+            forcedTrack: Int? = null,
+        ): VodRemux? {
             val extractor = MediaExtractor()
             return runCatching {
                 extractor.setDataSource(url, headers)
                 var video = -1
                 var videoType = 0
                 var durationUs = 0L
-                class Audio(val track: Int, val type: Int, val channels: Int, val format: MediaFormat)
+                class Audio(val track: Int, val type: Int, val channels: Int, val format: MediaFormat, val language: String?)
                 val audios = ArrayList<Audio>()
+                val allAudio = ArrayList<Int>()
                 for (i in 0 until extractor.trackCount) {
                     val format = extractor.getTrackFormat(i)
                     val mime = format.getString(MediaFormat.KEY_MIME).orEmpty().lowercase()
@@ -72,15 +99,23 @@ internal class VodRemux private constructor(
                                 else -> 0
                             }
                             val channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2
-                            Log.i(TAG, "VOD sound track $i: $mime, $channels channels")
-                            if (type != 0) audios += Audio(i, type, channels, format)
+                            val language = format.getString(MediaFormat.KEY_LANGUAGE)?.takeIf { it.isNotBlank() && it != "und" }
+                            Log.i(TAG, "VOD sound track $i: $mime, $channels channels, language=$language")
+                            allAudio += i
+                            if (type != 0) audios += Audio(i, type, channels, format, language)
                         }
                     }
                 }
-                // The first sound track we can carry, as the file lists it (usually the main language).
-                val audio = audios.firstOrNull()
+                // The sound picked on the cast screen; else the one playing on the phone (by language, then by its
+                // place among the tracks); else the first we can carry, as the file lists it (usually the main language).
+                val wanted = normalizeLanguage(preferredLanguage)
+                val audio = audios.firstOrNull { it.track == forcedTrack }
+                    ?: wanted?.let { w -> audios.firstOrNull { normalizeLanguage(it.language) == w } }
+                    ?: allAudio.getOrNull(preferredPosition)?.let { track -> audios.firstOrNull { it.track == track } }
+                    ?: audios.firstOrNull()
                 val plainStereo = audio != null && audio.type == TsWriter.AAC && audio.channels <= 2
-                val needed = !plainStereo || containerMime != "video/mp4"
+                // A sound track other than the file's first can only be had this way: the device plays the first.
+                val needed = !plainStereo || containerMime != "video/mp4" || (allAudio.size > 1 && audio?.track != allAudio.first())
                 if (video < 0 || audio == null || !needed || durationUs <= 0L) {
                     Log.i(TAG, "VOD sent as it is (video=${video >= 0} audio=${audio?.type} needed=$needed duration=$durationUs)")
                     extractor.release()
@@ -124,7 +159,13 @@ internal class VodRemux private constructor(
                 val description = "${if (videoType == TsWriter.HEVC) "HEVC" else "H.264"} + " +
                     "${when (audio.type) { TsWriter.AAC -> "AAC"; TsWriter.AC3 -> "AC-3"; else -> "E-AC-3" }} ${audio.channels}ch"
                 Log.i(TAG, "VOD remux for the Cast device: $description, ${durationUs / 1_000_000} s")
-                VodRemux(extractor, VodSegmenter(source, durationUs, videoType, audio.type, config, aacConfig), description)
+                val choices = audios.map { a ->
+                    val name = a.language?.let { java.util.Locale(it).displayLanguage.ifBlank { it } } ?: "Track ${allAudio.indexOf(a.track) + 1}"
+                    val codec = when (a.type) { TsWriter.AAC -> "AAC"; TsWriter.AC3 -> "Dolby"; else -> "Dolby+" }
+                    val layout = when (a.channels) { 1 -> "mono"; 2 -> "stereo"; 6 -> "5.1"; 8 -> "7.1"; else -> "${a.channels}ch" }
+                    a.track to "$name · $codec $layout"
+                }
+                VodRemux(extractor, VodSegmenter(source, durationUs, videoType, audio.type, config, aacConfig), description, choices, audio.track)
             }.getOrElse {
                 Log.w(TAG, "Couldn't open the file for the Cast device; sending it as it is", it)
                 runCatching { extractor.release() }

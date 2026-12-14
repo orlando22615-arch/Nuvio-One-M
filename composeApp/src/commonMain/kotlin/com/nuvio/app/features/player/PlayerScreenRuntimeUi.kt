@@ -517,6 +517,15 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
                             url = castSourceUrl, headers = activeSourceHeaders, title = title, subtitle = activeStreamTitle,
                             poster = poster, positionMs = playbackSnapshot.positionMs, live = castLive,
                             filename = activeSourceFilename,
+                            audioLanguage = audioTracks.firstOrNull { it.index == selectedAudioIndex }?.language,
+                            audioPosition = audioTracks.indexOfFirst { it.index == selectedAudioIndex },
+                            subtitles = visibleAddonSubtitles.take(40).map { sub ->
+                                com.nuvio.app.features.cast.CastSubtitle(
+                                    url = sub.url, language = sub.language,
+                                    label = listOfNotNull(sub.display.ifBlank { sub.language }, sub.label?.takeIf { it.isNotBlank() }).joinToString(" · "),
+                                )
+                            },
+                            subtitleUrl = selectedAddonSubtitle?.url?.takeIf { useCustomSubtitles },
                         )
                     ) == true
                     if (!sent) com.nuvio.app.features.cast.CastHost.stop?.invoke()

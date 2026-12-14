@@ -15,10 +15,21 @@ import java.nio.ByteOrder
  * One per cast: the decoder and encoder carry on from one segment to the next, so the sound stays seamless.
  */
 internal class StereoAudio {
-    private companion object {
-        const val TAG = "NuvioCast"
-        const val MIME = MediaFormat.MIMETYPE_AUDIO_AAC
-        const val TIMEOUT_US = 10_000L
+    companion object {
+        private const val TAG = "NuvioCast"
+
+        /**
+         * Moves the sound against the picture (ms, positive is later), for when they don't quite match on a device;
+         * set from the cast screen, and used for every segment made from then on.
+         */
+        @Volatile var offsetMs: Int = 0
+
+        /** Whether the sound now going to the Cast device is being made here (so moving it does something). */
+        @Volatile var transcoding: Boolean = false
+        private const val MIME = MediaFormat.MIMETYPE_AUDIO_AAC
+        private const val TIMEOUT_US = 10_000L
+        /** AAC encoders put this much silence (samples) in front; most say how much, this is the usual amount. */
+        private const val DEFAULT_ENCODER_DELAY = 2048
     }
 
     private var decoder: MediaCodec? = null
@@ -33,6 +44,7 @@ internal class StereoAudio {
     private val continuity = IntArray(1)
     private val pending = ArrayList<TsAudio.Frame>()
     private var failed = false
+    private var encoderDelay = DEFAULT_ENCODER_DELAY
     private val recent = LinkedHashMap<String, ByteArray>()
 
     /** [segment] with stereo sound, or as it came when it has stereo already (or anything goes wrong). */
@@ -45,6 +57,7 @@ internal class StereoAudio {
         track = parsed.track
         val result = runCatching {
             val frames = transcode(parsed)
+            transcoding = true
             TsAudio.rebuild(segment, parsed, frames, continuity)
         }.getOrElse {
             Log.w(TAG, "Couldn't turn the ${parsed.codec} sound into stereo; sending it as it is", it)
@@ -207,6 +220,13 @@ internal class StereoAudio {
         val info = MediaCodec.BufferInfo()
         while (true) {
             val index = enc.dequeueOutputBuffer(info, 0)
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                // The encoder's own silence at the start: the sound it encodes comes out that much later.
+                val format = enc.outputFormat
+                if (format.containsKey("encoder-delay")) encoderDelay = format.getInteger("encoder-delay")
+                Log.i(TAG, "AAC encoder delay: $encoderDelay samples")
+                continue
+            }
             if (index < 0) break
             if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && info.size > 0) {
                 val buffer = enc.getOutputBuffer(index)!!
@@ -215,7 +235,9 @@ internal class StereoAudio {
                 val raw = ByteArray(info.size)
                 buffer.get(raw)
                 val frame = TsAudio.adtsHeader(raw.size, sampleRateIndex, 2) + raw
-                pending += TsAudio.Frame(info.presentationTimeUs * 9 / 100, frame)
+                val rate = TsAudio.SAMPLE_RATES.getOrElse(sampleRateIndex) { 48000 }
+                val pts = info.presentationTimeUs * 9 / 100 - encoderDelay * 90_000L / rate + offsetMs * 90L
+                pending += TsAudio.Frame(pts, frame)
             }
             enc.releaseOutputBuffer(index, false)
         }
