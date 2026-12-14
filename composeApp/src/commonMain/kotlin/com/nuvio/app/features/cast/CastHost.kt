@@ -66,6 +66,8 @@ object CastHost {
     var seekTo: ((Long) -> Unit)? = null
     var stop: (() -> Unit)? = null
     var selectAudio: ((Long) -> Unit)? = null
+    /** Add-on subtitles the phone found after casting started, to offer on the device too. */
+    var offerSubtitles: ((List<CastSubtitle>) -> Unit)? = null
     /** Switches subtitles on the device to the track with this id, or off with null. */
     var selectSubtitle: ((Long?) -> Unit)? = null
     /** Moves the sound later (positive) or earlier (negative) by this many ms, when the phone makes the sound. */

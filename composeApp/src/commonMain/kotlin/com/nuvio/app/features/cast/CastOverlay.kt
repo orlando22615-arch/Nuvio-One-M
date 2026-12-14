@@ -61,8 +61,8 @@ fun CastOverlay(ui: CastUi, title: String, live: Boolean, onChangeSource: (() ->
                 RoundButton(if (ui.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, big = true) { CastHost.togglePlayback?.invoke() }
                 if (!live) RoundButton(Icons.Rounded.Forward10) { CastHost.seekTo?.invoke(ui.positionMs + 10_000L) }
             }
-            // Sound track and subtitles on the device, each in a list to pick from.
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            // Sound track and subtitles on the device, each in a list to pick from; one under the other, so they fit a phone too.
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 if (ui.audioTracks.size > 1) {
                     TrackPicker(
                         label = "Sound",
@@ -114,8 +114,9 @@ private fun TrackPicker(
 ) {
     var open by remember { mutableStateOf(false) }
     Box {
-        TextButton(onClick = { open = true }) {
-            Text("$label: $current", color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        // A clear button, so it's seen as one: the list opens under it.
+        androidx.compose.material3.OutlinedButton(onClick = { open = true }) {
+            Text("$label: $current  ▾", color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         androidx.compose.material3.DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             if (offOption) {

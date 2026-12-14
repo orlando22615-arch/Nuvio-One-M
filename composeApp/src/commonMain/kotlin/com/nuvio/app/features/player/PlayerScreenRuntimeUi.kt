@@ -507,6 +507,16 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
             val castLive = (contentType ?: parentMetaType)?.startsWith("livetv", ignoreCase = true) == true
             val castSourceUrl = p2pResolvedSourceUrl ?: activeSourceUrl
             val castSourceReady = activeTorrentInfoHash == null || p2pResolvedSourceUrl != null
+            val castSubtitles = visibleAddonSubtitles.take(40).map { sub ->
+                com.nuvio.app.features.cast.CastSubtitle(
+                    url = sub.url, language = sub.language,
+                    label = listOfNotNull(sub.display.ifBlank { sub.language }, sub.label?.takeIf { it.isNotBlank() }).joinToString(" · "),
+                )
+            }
+            // Add-on subtitles often come in after casting has started: offer them on the device too.
+            androidx.compose.runtime.LaunchedEffect(casting, castSubtitles) {
+                if (casting && castSubtitles.isNotEmpty()) com.nuvio.app.features.cast.CastHost.offerSubtitles?.invoke(castSubtitles)
+            }
             androidx.compose.runtime.LaunchedEffect(casting, castSourceUrl, castSourceReady) {
                 if (casting) {
                     // P2P URLs are phone-local. Wait until the engine has opened its HTTP stream;
@@ -519,12 +529,7 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
                             filename = activeSourceFilename,
                             audioLanguage = audioTracks.firstOrNull { it.index == selectedAudioIndex }?.language,
                             audioPosition = audioTracks.indexOfFirst { it.index == selectedAudioIndex },
-                            subtitles = visibleAddonSubtitles.take(40).map { sub ->
-                                com.nuvio.app.features.cast.CastSubtitle(
-                                    url = sub.url, language = sub.language,
-                                    label = listOfNotNull(sub.display.ifBlank { sub.language }, sub.label?.takeIf { it.isNotBlank() }).joinToString(" · "),
-                                )
-                            },
+                            subtitles = castSubtitles,
                             subtitleUrl = selectedAddonSubtitle?.url?.takeIf { useCustomSubtitles },
                         )
                     ) == true

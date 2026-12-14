@@ -22,6 +22,7 @@ import com.google.android.gms.cast.framework.media.RemoteMediaClient
 import com.google.android.gms.common.images.WebImage
 import com.nuvio.app.features.cast.CastHost
 import com.nuvio.app.features.cast.CastLoad
+import com.nuvio.app.features.cast.CastSubtitle
 import com.nuvio.app.features.cast.CastUi
 import java.util.concurrent.Executors
 
@@ -85,12 +86,15 @@ object CastController {
             if (remux != null && id >= REMUX_AUDIO_BASE) switchRemuxAudio(ctx, (id - REMUX_AUDIO_BASE).toInt())
             else selectDeviceAudio(ctx, id)
         }
+        CastHost.offerSubtitles = { subs -> offerSubtitles(subs) }
         CastHost.selectSubtitle = { id ->
-            val rmc = client(ctx)
-            val tracks = rmc?.mediaInfo?.mediaTracks.orEmpty()
-            val keep = rmc?.mediaStatus?.activeTrackIds?.toList().orEmpty()
-                .filter { activeId -> tracks.none { it.id == activeId && it.type == com.google.android.gms.cast.MediaTrack.TYPE_TEXT } }
-            rmc?.setActiveMediaTracks((keep + listOfNotNull(id)).toLongArray())
+            if (!resendWithSubtitle(ctx, id)) {
+                val rmc = client(ctx)
+                val tracks = rmc?.mediaInfo?.mediaTracks.orEmpty()
+                val keep = rmc?.mediaStatus?.activeTrackIds?.toList().orEmpty()
+                    .filter { activeId -> tracks.none { it.id == activeId && it.type == com.google.android.gms.cast.MediaTrack.TYPE_TEXT } }
+                rmc?.setActiveMediaTracks((keep + listOfNotNull(id)).toLongArray())
+            }
         }
         CastHost.shiftAudio = { delta ->
             StereoAudio.offsetMs = (StereoAudio.offsetMs + delta).coerceIn(-2_000, 2_000)
@@ -107,6 +111,38 @@ object CastController {
     @Volatile private var currentRemux: VodRemux? = null
     @Volatile private var lastRequest: CastLoad? = null
     @Volatile private var languageApplied = false
+    /** The link and type last given to the device, to send again with subtitles. */
+    @Volatile private var lastSent: Pair<String, String>? = null
+
+    /**
+     * Add-on subtitles often arrive a few seconds after casting has started. They're kept with what was sent and
+     * offered in the subtitle list; picking one sends the film again with them (the device can't add tracks later).
+     */
+    private fun offerSubtitles(subs: List<CastSubtitle>) {
+        val req = lastRequest ?: return
+        if (req.live || subs.isEmpty() || req.subtitles.map { it.url } == subs.map { it.url }) return
+        Log.i(TAG, "Subtitles from the phone after sending: ${subs.size}")
+        lastRequest = req.copy(subtitles = subs)
+        val ui = CastHost.ui.value ?: return
+        if (ui.subtitleTracks.isEmpty()) {
+            CastHost.ui.value = ui.copy(subtitleTracks = subs.mapIndexed { i, sub -> (SUBTITLE_ID_BASE + i) to sub.label })
+        }
+    }
+
+    /**
+     * Subtitles the phone found after the film was sent aren't on the device: send it again with them, from where
+     * it is. False when the device already has the track (or subtitles go off), so it's simply switched there.
+     */
+    private fun resendWithSubtitle(ctx: CastContext, id: Long?): Boolean {
+        val rmc = client(ctx) ?: return false
+        val req = lastRequest ?: return false
+        val sent = lastSent ?: return false
+        if (id == null || rmc.mediaInfo?.mediaTracks.orEmpty().any { it.id == id }) return false
+        val sub = req.subtitles.getOrNull((id - SUBTITLE_ID_BASE).toInt()) ?: return false
+        CastHost.ui.value = CastHost.ui.value?.copy(message = "Adding the subtitles…")
+        sendToDevice(ctx, req.copy(positionMs = rmc.approximateStreamPosition, subtitleUrl = sub.url), sent.first, sent.second)
+        return true
+    }
 
     private fun selectDeviceAudio(ctx: CastContext, id: Long) {
         run {
@@ -342,6 +378,7 @@ object CastController {
     private fun sendToDevice(ctx: CastContext, req: CastLoad, castUrl: String, mime: String) {
         val rmc = client(ctx) ?: return
         val a = activity
+        lastSent = castUrl to mime
         Log.i(TAG, "Sending: live=${req.live} from=${req.url.substringBefore('?').takeLast(40)} to=${castUrl.substringBefore('?').takeLast(40)} mime=$mime")
         if (!castable(castUrl)) {
             a?.runOnUiThread { Toast.makeText(a, "This one only plays on the phone, so it can't be cast.", Toast.LENGTH_LONG).show() }
@@ -440,6 +477,7 @@ object CastController {
         }
         val textTracks = rmc.mediaInfo?.mediaTracks.orEmpty().filter { it.type == com.google.android.gms.cast.MediaTrack.TYPE_TEXT }
         val subtitles = textTracks.map { it.id to (it.name?.takeIf { n -> n.isNotBlank() } ?: it.language ?: "Subtitles") }
+            .ifEmpty { lastRequest?.takeIf { !it.live }?.subtitles.orEmpty().mapIndexed { i, sub -> (SUBTITLE_ID_BASE + i) to sub.label } }
         val activeSubtitle = status?.activeTrackIds?.toList()?.firstOrNull { id -> textTracks.any { it.id == id } }
         val session = context?.sessionManager?.currentCastSession
         if (status != null && status.playerState != lastState) {
@@ -452,6 +490,7 @@ object CastController {
             audioTracks = named, activeAudio = active,
             subtitleTracks = subtitles, activeSubtitle = activeSubtitle,
             audioOffsetMs = if (StereoAudio.transcoding) StereoAudio.offsetMs else null,
+            note = if (StereoAudio.transcoding) null else old.note,
             volume = session?.volume?.toFloat() ?: old.volume, muted = session?.isMute ?: old.muted,
         )
     }
@@ -461,6 +500,7 @@ object CastController {
         override fun onSessionResumed(session: CastSession, wasSuspended: Boolean) = attach(session)
         override fun onSessionEnded(session: CastSession, error: Int) {
             currentRemux = null
+            lastSent = null
             if (!DlnaCastController.isActive()) { CastHost.ui.value = null; CastRelay.stop() }
         }
         override fun onSessionStarting(session: CastSession) {}
