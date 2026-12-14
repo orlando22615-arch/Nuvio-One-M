@@ -40,6 +40,8 @@ object CastRelay {
         val direct: Boolean = false,
         /** Served at /live.ts as one endless MPEG-TS stream, for DLNA TVs (an HLS source is joined segment by segment). */
         val liveTs: Boolean = false,
+        /** Segments with 5.1 sound get stereo sound, for Cast receivers that stop on 5.1 (the Shield's). */
+        val stereo: StereoAudio? = null,
     )
 
     private val sessions = ConcurrentHashMap<String, Session>()
@@ -120,7 +122,12 @@ object CastRelay {
      * passed on as plain TS, with the DLNA streaming headers those TVs ask for.
      */
     @Synchronized
-    fun shareHttp(url: String, requestHeaders: Map<String, String>, liveTs: Boolean = false): String? {
+    fun shareHttp(
+        url: String,
+        requestHeaders: Map<String, String>,
+        liveTs: Boolean = false,
+        stereoAudio: Boolean = false,
+    ): String? {
         val upstreamUrl = runCatching { URI(url) }.getOrNull() ?: return null
         if (upstreamUrl.scheme !in setOf("http", "https") || upstreamUrl.host.isNullOrBlank()) return null
         val address = lanAddress() ?: return null
@@ -130,7 +137,7 @@ object CastRelay {
             key.lowercase() !in setOf("host", "connection", "content-length", "transfer-encoding", "range")
         }
         val proxyBaseUrl = "http://${host}:${socket.localPort}/c/$key"
-        sessions.clear()
+        releaseSessions()
         sessions[key] = Session(
             key = key,
             manifest = null,
@@ -141,6 +148,7 @@ object CastRelay {
             proxyBaseUrl = proxyBaseUrl,
             direct = true,
             liveTs = liveTs,
+            stereo = if (stereoAudio) StereoAudio() else null,
         )
         Log.i(TAG, "HTTP relay ready: host=$host:${socket.localPort} headers=${safeHeaders.keys} sourceScheme=${upstreamUrl.scheme} liveTs=$liveTs")
         return if (liveTs) "$proxyBaseUrl/live.ts" else "$proxyBaseUrl/s/0"
@@ -235,9 +243,14 @@ object CastRelay {
     /** Casting ended: close the door. */
     @Synchronized
     fun stop() {
-        sessions.clear()
+        releaseSessions()
         runCatching { server?.close() }
         server = null
+    }
+
+    private fun releaseSessions() {
+        sessions.values.forEach { it.stereo?.release() }
+        sessions.clear()
     }
 
     private fun cors(h: StringBuilder) {
@@ -315,13 +328,22 @@ object CastRelay {
             } else null
             val h = StringBuilder("HTTP/1.1 ${r.code} ${r.message.ifBlank { "OK" }}\r\n")
             cors(h)
+            // A live channel's segment, for a Cast device: 5.1 sound becomes stereo (the picture stays as it is).
+            val isTs = !isHls && !isDash && session.stereo != null && (
+                url.substringBefore('?').endsWith(".ts", true) ||
+                    r.header("Content-Type").orEmpty().contains("mp2t", true) ||
+                    (!head && r.isSuccessful && runCatching { r.body?.source()?.peek()?.readByte() == 0x47.toByte() }.getOrDefault(false))
+                )
+            val tsBody = if (!head && r.isSuccessful && isTs && session.stereo != null && headers["range"] == null) {
+                r.body?.bytes()?.let { session.stereo.process(url, it) }
+            } else null
             val contentType = when {
                 hlsBody != null -> "application/vnd.apple.mpegurl"
                 dashBody != null -> "application/dash+xml"
                 else -> r.header("Content-Type")
             }
             contentType?.let { h.append("Content-Type: $it\r\n") }
-            val contentLength = hlsBody?.size?.toString() ?: dashBody?.size?.toString() ?: r.header("Content-Length")
+            val contentLength = hlsBody?.size?.toString() ?: dashBody?.size?.toString() ?: tsBody?.size?.toString() ?: r.header("Content-Length")
             contentLength?.let { h.append("Content-Length: $it\r\n") }
             for (name in listOf("Content-Range", "Accept-Ranges", "ETag", "Last-Modified")) {
                 r.header(name)?.let { h.append("$name: $it\r\n") }
@@ -331,6 +353,7 @@ object CastRelay {
             if (!head) {
                 if (hlsBody != null) out.write(hlsBody)
                 else if (dashBody != null) out.write(dashBody)
+                else if (tsBody != null) out.write(tsBody)
                 else r.body?.byteStream()?.use { it.copyTo(out, 32 * 1024) }
             }
             out.flush()

@@ -223,7 +223,9 @@ object CastController {
         val hls = hlsVersionOf(source)?.takeIf { CastRelay.isHlsPlaylist(it, req.headers) }
         if (hls == null) Log.w(TAG, "No HLS version of this channel; sending the TS stream, which the receiver may not play")
         val url = hls ?: source
-        return (CastRelay.shareHttp(url, req.headers) ?: url) to if (hls != null) "application/x-mpegURL" else "video/mp2t"
+        // 5.1 sound is folded into stereo on the way: many Cast receivers (the Shield's) stop at once on 5.1.
+        return (CastRelay.shareHttp(url, req.headers, stereoAudio = hls != null) ?: url) to
+            if (hls != null) "application/x-mpegURL" else "video/mp2t"
     }
 
     private fun castUrlFor(req: CastLoad): String {
