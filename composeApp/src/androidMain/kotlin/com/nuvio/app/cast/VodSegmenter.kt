@@ -5,8 +5,8 @@ import java.io.ByteArrayOutputStream
 /**
  * Cuts a film or episode into HLS segments of MPEG-TS, read on demand from a [Source] (on the phone: Android's
  * MediaExtractor over the stream's link). Segment n holds the pictures whose group starts in [n*length, (n+1)*length)
- * and the sound in that same span, so segments follow each other without gaps or overlap whatever the keyframes are,
- * and the Cast device can jump to any of them.
+ * and the sound from its first keyframe up to the next segment's, so segments follow each other without gaps or
+ * overlap whatever the keyframes are, and the Cast device can jump to any of them.
  *
  * Plain Kotlin on purpose, so it can be tested without a device.
  */
@@ -53,6 +53,14 @@ internal class VodSegmenter(
         append("#EXT-X-ENDLIST\n")
     }
 
+    /**
+     * Where the sound of the segment starting at [segmentStart] begins: at its first keyframe when it has one
+     * (one segment length at most past the start), otherwise at the start itself. Both neighbours work this out
+     * the same way, so the sound has no gaps or overlap.
+     */
+    private fun soundBoundary(segmentStart: Long, keyframe: Long): Long =
+        if (keyframe >= segmentStart && keyframe < segmentStart + segmentUs) keyframe else segmentStart
+
     private fun ticks(us: Long) = us * 9 / 100 + OFFSET
 
     fun segment(index: Int): ByteArray {
@@ -60,25 +68,35 @@ internal class VodSegmenter(
         val end = if (index >= segmentCount - 1) Long.MAX_VALUE else start + segmentUs
         source.seek(start)
         val pictures = ArrayList<Sample>()
-        val sounds = ArrayList<Sample>()
+        val heard = ArrayList<Sample>()
         var inGroup = false
+        var firstKey = -1L // first keyframe in [start, end): where this segment's sound starts
+        var nextKey = -1L // first keyframe at or after end: where the next segment's sound starts
         var videoDone = false
-        var audioDone = false
-        while (!(videoDone && audioDone)) {
+        while (true) {
             val sample = source.read() ?: break
             if (sample.video) {
                 if (videoDone) continue
                 if (sample.keyframe) {
-                    if (sample.timeUs >= end) { videoDone = true; continue }
+                    if (sample.timeUs >= end) { videoDone = true; nextKey = sample.timeUs; continue }
                     inGroup = index == 0 || sample.timeUs >= start
+                    if (inGroup && firstKey < 0 && sample.timeUs >= start) firstKey = sample.timeUs
                 }
                 if (inGroup) pictures += sample
             } else {
-                if (sample.timeUs >= end) audioDone = true
-                else if (index == 0 || sample.timeUs >= start) sounds += sample
+                heard += sample
             }
-            if (end != Long.MAX_VALUE && sample.timeUs > end + READ_AHEAD_US) break
+            if (end == Long.MAX_VALUE) continue
+            // Done once the next segment's start is known and the sound has got past it.
+            val soundEnd = soundBoundary(end, nextKey)
+            if ((videoDone || sample.timeUs > end + segmentUs) && heard.isNotEmpty() && heard.last().timeUs >= soundEnd) break
+            if (sample.timeUs > end + READ_AHEAD_US) break
         }
+        // Sound starts and ends where the pictures' groups do, so both tracks of a segment cover the same time
+        // span. A player that lines each segment up on its own (the Shield's) then keeps them in sync.
+        val soundStart = if (index == 0) Long.MIN_VALUE else soundBoundary(start, firstKey)
+        val soundEnd = if (end == Long.MAX_VALUE) Long.MAX_VALUE else soundBoundary(end, nextKey)
+        val sounds = heard.filter { it.timeUs >= soundStart && it.timeUs < soundEnd }
 
         val (decodeTimes, delay) = TsWriter.decodeTimes(pictures.map { ticks(it.timeUs) }, decodeDelay)
         decodeDelay = delay
