@@ -127,7 +127,7 @@ internal suspend fun loadAddonSubtitles(
                 }.orEmpty()
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                subtitleLog.w { "Add-on subtitles from ${request.addonName} failed: ${error.message}" }
+                subtitleLog.w { "Add-on subtitles from ${request.addonName} failed: ${error::class.simpleName}" } // not the message: it can hold the add-on's private link
                 emptyList()
             }
             subtitleLog.i { "Add-on subtitles from ${request.addonName}: ${subtitles.size}" }
