@@ -466,7 +466,17 @@ fun OnDemandPage(
     if (manageGroups) {
         ManageGroupsDialog(
             categories = allCategories, order = groupOrder, names = groupNames, hidden = hiddenCategories,
-            onSave = { h, o, n -> onSaveGroups(h, o, n); manageGroups = false },
+            onSave = { h, o, n ->
+                // The dialog only holds this page's groups (Movies or Series): keep the other page's
+                // hidden groups, order and names, so saving Series doesn't undo Movies and back.
+                val mine = allCategories.map { it.uid }.toSet()
+                onSaveGroups(
+                    hiddenCategories.filterNot { it in mine }.toSet() + h,
+                    groupOrder.filterNot { it in mine } + o,
+                    groupNames.filterKeys { it !in mine } + n,
+                )
+                manageGroups = false
+            },
             onDismiss = { manageGroups = false },
         )
     }
