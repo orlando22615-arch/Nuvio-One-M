@@ -12,14 +12,14 @@ import java.io.ByteArrayOutputStream
  */
 internal class VodSegmenter(
     private val source: Source,
-    private val durationUs: Long,
+    val durationUs: Long,
     private val videoStreamType: Int,
     private val audioStreamType: Int,
     /** SPS/PPS (and VPS) in Annex-B, put in front of every keyframe. */
     private val videoConfig: ByteArray?,
     /** AAC's AudioSpecificConfig, to give each AAC frame its ADTS header; null for Dolby. */
     private val aacConfig: ByteArray?,
-    private val segmentUs: Long = 4_000_000L,
+    val segmentUs: Long = 4_000_000L,
 ) {
     /** A sample of the picture, the sound, or (with [text] its track number) a subtitle track. */
     class Sample(val video: Boolean, val timeUs: Long, val keyframe: Boolean, val data: ByteArray, val text: Int = -1)
@@ -72,7 +72,14 @@ internal class VodSegmenter(
      * mapped onto the TS segments' clock. A line ends where the track's next sample starts (3GPP text marks ends with
      * an empty sample), at most [MAX_LINE_US] on.
      */
-    fun vttSegment(index: Int, track: Int, mime: String, samples: List<Sample>): String = buildString {
+    fun vttSegment(
+        index: Int,
+        track: Int,
+        mime: String,
+        samples: List<Sample>,
+        /** A sample's cue text and, when the sample carries it, its length in µs. */
+        decode: (String, Sample) -> Pair<String, Long?>? = { m, s -> SubtitleText.decode(m, s.data)?.let { it to SubtitleText.durationOf(m, s.data) } },
+    ): String = buildString {
         append("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:").append(OFFSET).append(",LOCAL:00:00:00.000\n\n")
         val start = if (index == 0) Long.MIN_VALUE else index * segmentUs
         val end = if (index >= segmentCount - 1) Long.MAX_VALUE else (index + 1) * segmentUs
@@ -80,9 +87,10 @@ internal class VodSegmenter(
         val own = samples.filter { it.text == track }.distinctBy { it.timeUs }.sortedBy { it.timeUs }
         own.forEachIndexed { i, sample ->
             if (sample.timeUs < start || sample.timeUs >= end) return@forEachIndexed
-            val text = SubtitleText.decode(mime, sample.data) ?: return@forEachIndexed
+            val (text, length) = decode(mime, sample) ?: return@forEachIndexed
             val next = own.getOrNull(i + 1)?.timeUs ?: Long.MAX_VALUE
-            val until = minOf(next, sample.timeUs + MAX_LINE_US, durationUs)
+            val until = if (length != null) minOf(sample.timeUs + length, durationUs)
+                else minOf(next, sample.timeUs + MAX_LINE_US, durationUs)
             if (until <= sample.timeUs) return@forEachIndexed
             append(SubtitleText.clock(sample.timeUs)).append(" --> ").append(SubtitleText.clock(until)).append('\n')
             append(text).append("\n\n")

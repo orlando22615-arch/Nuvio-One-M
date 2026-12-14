@@ -8,6 +8,29 @@ internal object SubtitleText {
     /** The subtitle track types this can turn into WebVTT (picture subtitles, such as PGS, can't). */
     val MIMES = setOf("text/3gpp-tt", "application/x-subrip", "text/vtt", "text/x-ssa", "text/x-ass")
 
+    /**
+     * Media3's MKV reader puts a sample's timing in front of it: "1\n00:00:00,000 --> 00:00:02,500\n" for SubRip,
+     * "Dialogue: 0:00:00:00,0:00:02:50," for SSA. The line's length, from that, in µs; null when there's none.
+     */
+    fun durationOf(mime: String, data: ByteArray): Long? {
+        val head = String(data, 0, minOf(data.size, 64), Charsets.UTF_8)
+        if (mime == "application/x-subrip") {
+            val m = Regex("""^\d+\r?\n(\d+):(\d\d):(\d\d)[,.](\d{3}) --> (\d+):(\d\d):(\d\d)[,.](\d{3})""").find(head) ?: return null
+            val v = m.groupValues.drop(1).map { it.toLong() }
+            val start = ((v[0] * 60 + v[1]) * 60 + v[2]) * 1000 + v[3]
+            val end = ((v[4] * 60 + v[5]) * 60 + v[6]) * 1000 + v[7]
+            return ((end - start) * 1000).takeIf { it > 0 }
+        }
+        if (mime == "text/x-ssa" || mime == "text/x-ass") {
+            val m = Regex("""^Dialogue: (\d+):(\d\d):(\d\d):(\d\d),(\d+):(\d\d):(\d\d):(\d\d),""").find(head) ?: return null
+            val v = m.groupValues.drop(1).map { it.toLong() }
+            val start = ((v[0] * 60 + v[1]) * 60 + v[2]) * 100 + v[3]
+            val end = ((v[4] * 60 + v[5]) * 60 + v[6]) * 100 + v[7]
+            return ((end - start) * 10_000).takeIf { it > 0 }
+        }
+        return null
+    }
+
     /** One sample's text as WebVTT cue text, or null when it's empty (3GPP text marks a line's end that way). */
     fun decode(mime: String, data: ByteArray): String? {
         val raw = when (mime) {
@@ -23,7 +46,8 @@ internal object SubtitleText {
             }
             "text/x-ssa", "text/x-ass" -> {
                 // ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text: the text is after 8 commas.
-                val line = String(data, Charsets.UTF_8)
+                // Without Media3's timing in front (see durationOf), if it's there.
+                val line = String(data, Charsets.UTF_8).replace(Regex("""^Dialogue: [^,]*,[^,]*,"""), "")
                 var at = 0
                 repeat(8) {
                     val comma = line.indexOf(',', at)
@@ -32,6 +56,8 @@ internal object SubtitleText {
                 }
                 line.substring(at).replace(Regex("""\{[^}]*}"""), "").replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
             }
+            "application/x-subrip" ->
+                String(data, Charsets.UTF_8).replace(Regex("""^\d+\r?\n\d+:\d\d:\d\d[,.]\d{3} --> \d+:\d\d:\d\d[,.]\d{3}\r?\n"""), "")
             else -> String(data, Charsets.UTF_8)
         }
         val text = raw.trimEnd('\u0000').replace("\r\n", "\n").replace('\r', '\n')
