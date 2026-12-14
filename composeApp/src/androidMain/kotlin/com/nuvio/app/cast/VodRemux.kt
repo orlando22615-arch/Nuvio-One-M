@@ -109,6 +109,7 @@ internal class VodRemux private constructor(
                 // The sound picked on the cast screen; else the one playing on the phone (by language, then by its
                 // place among the tracks); else the first we can carry, as the file lists it (usually the main language).
                 val wanted = normalizeLanguage(preferredLanguage)
+                Log.i(TAG, "VOD sound wanted: language=$preferredLanguage ($wanted) position=$preferredPosition forced=$forcedTrack")
                 val audio = audios.firstOrNull { it.track == forcedTrack }
                     ?: wanted?.let { w -> audios.firstOrNull { normalizeLanguage(it.language) == w } }
                     ?: allAudio.getOrNull(preferredPosition)?.let { track -> audios.firstOrNull { it.track == track } }
@@ -158,7 +159,7 @@ internal class VodRemux private constructor(
                 }
                 val description = "${if (videoType == TsWriter.HEVC) "HEVC" else "H.264"} + " +
                     "${when (audio.type) { TsWriter.AAC -> "AAC"; TsWriter.AC3 -> "AC-3"; else -> "E-AC-3" }} ${audio.channels}ch"
-                Log.i(TAG, "VOD remux for the Cast device: $description, ${durationUs / 1_000_000} s")
+                Log.i(TAG, "VOD remux for the Cast device: $description (track ${audio.track}, ${audio.language}), ${durationUs / 1_000_000} s")
                 val choices = audios.map { a ->
                     val name = a.language?.let { java.util.Locale(it).displayLanguage.ifBlank { it } } ?: "Track ${allAudio.indexOf(a.track) + 1}"
                     val codec = when (a.type) { TsWriter.AAC -> "AAC"; TsWriter.AC3 -> "Dolby"; else -> "Dolby+" }

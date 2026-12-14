@@ -235,8 +235,9 @@ internal class StereoAudio {
                 val raw = ByteArray(info.size)
                 buffer.get(raw)
                 val frame = TsAudio.adtsHeader(raw.size, sampleRateIndex, 2) + raw
-                val rate = TsAudio.SAMPLE_RATES.getOrElse(sampleRateIndex) { 48000 }
-                val pts = info.presentationTimeUs * 9 / 100 - encoderDelay * 90_000L / rate + offsetMs * 90L
+                // The encoder's reported delay is only logged: moving the sound back by it made the Shield worse (tested
+                // in 3.3), so its timestamps already account for it. Only the user's own correction is applied.
+                val pts = info.presentationTimeUs * 9 / 100 + offsetMs * 90L
                 pending += TsAudio.Frame(pts, frame)
             }
             enc.releaseOutputBuffer(index, false)
