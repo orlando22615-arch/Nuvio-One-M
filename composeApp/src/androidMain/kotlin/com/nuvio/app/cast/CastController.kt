@@ -218,12 +218,31 @@ object CastController {
      * version, checked first, and always through the phone's relay, which adds those headers (and the provider's own).
      */
     private fun googleCastSourceFor(req: CastLoad): Pair<String, String> {
-        if (!req.live) return castUrlFor(req) to mimeFor(req.url, req.live, req.filename)
+        stereoRelay = false
+        if (!req.live) {
+            val mime = mimeFor(req.url, req.live, req.filename)
+            // A film or episode the receiver can't play as it is (Dolby or 5.1 sound, or MKV): the phone makes HLS of it.
+            if (mime == "video/x-matroska" || mime == "video/mp4") {
+                val source = playableSource(req.url)
+                if ("/yt/" !in source) {
+                    VodRemux.open(source, req.headers, mime)?.let { remux ->
+                        val shared = CastRelay.shareVod(remux)
+                        if (shared != null) {
+                            stereoRelay = true
+                            return shared to "application/x-mpegURL"
+                        }
+                        remux.release()
+                    }
+                }
+            }
+            return castUrlFor(req) to mime
+        }
         val source = playableSource(req.url)
         val hls = hlsVersionOf(source)?.takeIf { CastRelay.isHlsPlaylist(it, req.headers) }
         if (hls == null) Log.w(TAG, "No HLS version of this channel; sending the TS stream, which the receiver may not play")
         val url = hls ?: source
         // 5.1 sound is folded into stereo on the way: many Cast receivers (the Shield's) stop at once on 5.1.
+        stereoRelay = hls != null
         return (CastRelay.shareHttp(url, req.headers, stereoAudio = hls != null) ?: url) to
             if (hls != null) "application/x-mpegURL" else "video/mp2t"
     }
@@ -304,8 +323,15 @@ object CastController {
     }
 
     /** Sound formats the standard receiver often can't play (the picture plays, but silently). */
+    /** Whether the live channel now on the Cast device has its sound turned into stereo AAC on the way. */
+    @Volatile private var stereoRelay = false
+
     private fun audioNote(codec: String?) {
         val c = codec?.lowercase().orEmpty()
+        if (stereoRelay) {
+            Log.i(TAG, "Stream sound codec: ${codec ?: "unknown"} (sent as stereo AAC)")
+            return
+        }
         Log.i(TAG, "Stream sound codec: ${codec ?: "unknown"}")
         val risky = listOf("eac3", "e-ac-3", "ec-3", "ac3", "ac-3", "dts", "truehd", "mlp", "opus").any { c.contains(it) } && !c.contains("aac")
         val old = CastHost.ui.value ?: return

@@ -3,28 +3,80 @@ package com.nuvio.app.cast
 import java.io.ByteArrayOutputStream
 
 /**
- * Reads and rewrites the AAC sound of an MPEG-TS segment (the kind HLS live channels are made of), leaving the picture
- * and everything else exactly as it was. Used to hand a Cast device stereo sound when the channel sends 5.1, which
- * many Cast receivers (the Shield's among them) can't play: they stop at once and only show the Cast logo.
+ * Reads and rewrites the sound of an MPEG-TS segment (the kind HLS live channels are made of), leaving the picture
+ * and everything else exactly as it was. Used to hand a Cast device stereo AAC when the channel sends 5.1 AAC or
+ * Dolby (AC-3 / E-AC-3), which many Cast receivers (the Shield's among them) can't play: they stop at once and only
+ * show the Cast logo.
  *
  * Plain Kotlin on purpose, so it can be tested without a device.
  */
 internal object TsAudio {
     private const val PACKET = 188
     private const val STREAM_TYPE_AAC_ADTS = 0x0F
+    private const val STREAM_TYPE_AC3 = 0x81
+    private const val STREAM_TYPE_EAC3 = 0x87
+    private const val STREAM_TYPE_PRIVATE = 0x06
 
-    /** One ADTS frame (header included) and its presentation time on the 90 kHz clock. */
+    enum class Codec { AAC, AC3, EAC3 }
+
+    /** One audio frame (an ADTS frame with its header, or a Dolby sync frame) and its time on the 90 kHz clock. */
     class Frame(val pts: Long, val bytes: ByteArray)
 
+    /** Where the sound is: the PMT's PID, the sound's PID and its format. */
+    class Track(val pmtPid: Int, val audioPid: Int, val codec: Codec)
+
     class Segment(
-        val audioPid: Int,
+        val track: Track,
         /** The audio PES packets: where each one started (packet index) and its time. */
         val pesStarts: List<Pair<Int, Long>>,
         val frames: List<Frame>,
     ) {
-        val channels: Int get() = frames.firstOrNull()?.let { channelsOf(it.bytes) } ?: 0
+        val audioPid: Int get() = track.audioPid
+        val codec: Codec get() = track.codec
+        /** Channels of the sound: for Dolby the most it may have, as it's turned into AAC either way. */
+        val channels: Int get() = if (codec == Codec.AAC) frames.firstOrNull()?.let { channelsOf(it.bytes) } ?: 0 else 6
         val sampleRateIndex: Int get() = frames.firstOrNull()?.let { (it.bytes[2].toInt() shr 2) and 0x0F } ?: 0
+        val sampleRate: Int get() = frames.firstOrNull()?.let {
+            if (codec == Codec.AAC) SAMPLE_RATES.getOrElse((it.bytes[2].toInt() shr 2) and 0x0F) { 48000 } else dolbyRate(it.bytes)
+        } ?: 48000
+        /** Whether a Cast device needs stereo AAC instead. */
+        val needsStereo: Boolean get() = codec != Codec.AAC || channels > 2
     }
+
+    // AC-3 bit rates (kbit/s) by frmsizecod / 2.
+    private val AC3_BITRATES = intArrayOf(32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640)
+
+    private fun dolbyRate(frame: ByteArray): Int {
+        val fscod = (frame[4].toInt() and 0xC0) ushr 6
+        val bsid = (frame[5].toInt() and 0xF8) ushr 3
+        if (fscod == 3) return if (bsid > 10) intArrayOf(24000, 22050, 16000).getOrElse((frame[4].toInt() and 0x30) ushr 4) { 48000 } else 48000
+        return intArrayOf(48000, 44100, 32000)[fscod]
+    }
+
+    /** Size in bytes and samples of the Dolby sync frame at [pos], or null when it isn't one. */
+    private fun dolbyFrame(b: ByteArray, pos: Int): Pair<Int, Int>? {
+        if (pos + 6 > b.size || b[pos] != 0x0B.toByte() || b[pos + 1] != 0x77.toByte()) return null
+        val bsid = (b[pos + 5].toInt() and 0xF8) ushr 3
+        val fscod = (b[pos + 4].toInt() and 0xC0) ushr 6
+        return if (bsid <= 10) {
+            if (fscod == 3) return null
+            val code = b[pos + 4].toInt() and 0x3F
+            if (code / 2 >= AC3_BITRATES.size) return null
+            val rate = intArrayOf(48000, 44100, 32000)[fscod]
+            val words = (AC3_BITRATES[code / 2] * 1000L * 1536L / (rate * 16L)).toInt() + if (fscod == 1) code and 1 else 0
+            words * 2 to 1536
+        } else if (bsid <= 16) {
+            val words = (((b[pos + 2].toInt() and 0x07) shl 8) or (b[pos + 3].toInt() and 0xFF)) + 1
+            val blocks = if (fscod == 3) 6 else intArrayOf(1, 2, 3, 6)[(b[pos + 4].toInt() and 0x30) ushr 4]
+            words * 2 to blocks * 256
+        } else {
+            null
+        }
+    }
+
+    /** E-AC-3 dependent substreams belong with the frame before them. */
+    private fun isDependent(b: ByteArray, pos: Int): Boolean =
+        ((b[pos + 5].toInt() and 0xF8) ushr 3) > 10 && ((b[pos + 2].toInt() and 0xC0) ushr 6) == 1
 
     fun channelsOf(adts: ByteArray): Int = ((adts[2].toInt() and 0x01) shl 2) or ((adts[3].toInt() and 0xC0) ushr 6)
 
@@ -50,12 +102,13 @@ internal object TsAudio {
         return -1
     }
 
-    /** Finds the AAC sound in [ts]; null when there is none (or it isn't a TS segment at all). */
-    fun parse(ts: ByteArray, knownAudioPid: Int? = null): Segment? {
+    /** Finds the sound in [ts]; null when there is none we can read (or it isn't a TS segment at all). */
+    fun parse(ts: ByteArray, known: Track? = null): Segment? {
         val first = firstSync(ts)
         if (first < 0) return null
-        var pmtPid = -1
-        var audioPid = knownAudioPid ?: -1
+        var pmtPid = known?.pmtPid ?: -1
+        var track: Track? = known
+        var audioPid = known?.audioPid ?: -1
         val pesStarts = ArrayList<Pair<Int, Long>>()
         val frames = ArrayList<Frame>()
         var pes: ByteArrayOutputStream? = null
@@ -75,6 +128,24 @@ internal object TsAudio {
             val payload = carry + data.copyOfRange(minOf(9 + headerLength, data.size), data.size)
             var pos = 0
             var framePts = pts
+            if (track?.codec != Codec.AAC) {
+                while (pos + 6 <= payload.size) {
+                    val (size, samples) = dolbyFrame(payload, pos) ?: run { pos++; null } ?: continue
+                    if (pos + size > payload.size) break
+                    val frame = payload.copyOfRange(pos, pos + size)
+                    if (isDependent(payload, pos) && frames.isNotEmpty()) {
+                        val last = frames.removeAt(frames.size - 1)
+                        frames += Frame(last.pts, last.bytes + frame)
+                    } else {
+                        frames += Frame(framePts, frame)
+                        framePts += samples * 90000L / dolbyRate(frame)
+                    }
+                    pos += size
+                }
+                carry = payload.copyOfRange(pos, payload.size)
+                nextPts = framePts
+                return
+            }
             while (pos + 7 <= payload.size) {
                 if (payload[pos] != 0xFF.toByte() || (payload[pos + 1].toInt() and 0xF6) != 0xF0) { pos++; continue }
                 val length = ((payload[pos + 3].toInt() and 0x03) shl 11) or
@@ -99,7 +170,10 @@ internal object TsAudio {
             val start = payloadStart(ts, at)
             if (start >= 0) when {
                 pid == 0 && pusi(ts, at) && pmtPid < 0 -> pmtPid = patPmtPid(ts, start, at + PACKET)
-                pid == pmtPid && pusi(ts, at) && audioPid < 0 -> audioPid = pmtAacPid(ts, start, at + PACKET)
+                pid == pmtPid && pusi(ts, at) && audioPid < 0 -> {
+                    track = pmtAudio(ts, start, at + PACKET)?.let { (audio, codec) -> Track(pmtPid, audio, codec) }
+                    audioPid = track?.audioPid ?: -1
+                }
                 pid == audioPid && audioPid >= 0 -> {
                     if (pusi(ts, at)) {
                         finishPes()
@@ -113,8 +187,9 @@ internal object TsAudio {
             index++
         }
         finishPes()
-        if (audioPid < 0 || frames.isEmpty()) return null
-        return Segment(audioPid, pesStarts, frames)
+        val found = track ?: return null
+        if (frames.isEmpty()) return null
+        return Segment(found, pesStarts, frames)
     }
 
     private fun patPmtPid(ts: ByteArray, payload: Int, end: Int): Int {
@@ -132,9 +207,10 @@ internal object TsAudio {
         return -1
     }
 
-    private fun pmtAacPid(ts: ByteArray, payload: Int, end: Int): Int {
+    /** The first sound stream the PMT lists that we can read: AAC, AC-3 or E-AC-3. */
+    private fun pmtAudio(ts: ByteArray, payload: Int, end: Int): Pair<Int, Codec>? {
         val section = payload + 1 + (ts[payload].toInt() and 0xFF)
-        if (section + 12 > end) return -1
+        if (section + 12 > end) return null
         val sectionLength = ((ts[section + 1].toInt() and 0x0F) shl 8) or (ts[section + 2].toInt() and 0xFF)
         val programInfo = ((ts[section + 10].toInt() and 0x0F) shl 8) or (ts[section + 11].toInt() and 0xFF)
         var p = section + 12 + programInfo
@@ -143,10 +219,88 @@ internal object TsAudio {
             val type = ts[p].toInt() and 0xFF
             val pid = ((ts[p + 1].toInt() and 0x1F) shl 8) or (ts[p + 2].toInt() and 0xFF)
             val info = ((ts[p + 3].toInt() and 0x0F) shl 8) or (ts[p + 4].toInt() and 0xFF)
-            if (type == STREAM_TYPE_AAC_ADTS) return pid
+            val codec = when (type) {
+                STREAM_TYPE_AAC_ADTS -> Codec.AAC
+                STREAM_TYPE_AC3 -> Codec.AC3
+                STREAM_TYPE_EAC3 -> Codec.EAC3
+                STREAM_TYPE_PRIVATE -> privateDolby(ts, p + 5, minOf(p + 5 + info, last))
+                else -> null
+            }
+            if (codec != null) return pid to codec
             p += 5 + info
         }
-        return -1
+        return null
+    }
+
+    /** DVB marks Dolby in a private stream with a descriptor (0x6A AC-3, 0x7A E-AC-3, or a registration "AC-3"/"EAC3"). */
+    private fun privateDolby(ts: ByteArray, from: Int, to: Int): Codec? {
+        var d = from
+        while (d + 2 <= to) {
+            val tag = ts[d].toInt() and 0xFF
+            val length = ts[d + 1].toInt() and 0xFF
+            when (tag) {
+                0x6A -> return Codec.AC3
+                0x7A -> return Codec.EAC3
+                0x05 -> if (d + 6 <= to) {
+                    val id = String(ts, d + 2, 4, Charsets.US_ASCII)
+                    if (id == "AC-3") return Codec.AC3
+                    if (id == "EAC3") return Codec.EAC3
+                }
+            }
+            d += 2 + length
+        }
+        return null
+    }
+
+    /**
+     * A PMT packet with the sound stream turned into AAC (stream type 0x0F, its descriptors left out), for when Dolby
+     * sound is replaced by AAC. Other packets, and PMTs that span more than one packet, come back unchanged.
+     */
+    private fun pmtAsAac(ts: ByteArray, at: Int, audioPid: Int): ByteArray {
+        val packet = ts.copyOfRange(at, at + PACKET)
+        val payload = payloadStart(packet, 0)
+        if (payload < 0 || !pusi(packet, 0)) return packet
+        val section = payload + 1 + (packet[payload].toInt() and 0xFF)
+        if (section + 12 > PACKET) return packet
+        val sectionLength = ((packet[section + 1].toInt() and 0x0F) shl 8) or (packet[section + 2].toInt() and 0xFF)
+        val sectionEnd = section + 3 + sectionLength
+        if (sectionEnd > PACKET) return packet
+        val programInfo = ((packet[section + 10].toInt() and 0x0F) shl 8) or (packet[section + 11].toInt() and 0xFF)
+        val body = ByteArrayOutputStream()
+        body.write(packet, section, 12 + programInfo)
+        var p = section + 12 + programInfo
+        while (p + 5 <= sectionEnd - 4) {
+            val pid = ((packet[p + 1].toInt() and 0x1F) shl 8) or (packet[p + 2].toInt() and 0xFF)
+            val info = ((packet[p + 3].toInt() and 0x0F) shl 8) or (packet[p + 4].toInt() and 0xFF)
+            if (pid == audioPid) {
+                body.write(STREAM_TYPE_AAC_ADTS)
+                body.write(packet, p + 1, 2)
+                body.write(0xF0)
+                body.write(0x00)
+            } else {
+                body.write(packet, p, 5 + info)
+            }
+            p += 5 + info
+        }
+        val newSection = body.toByteArray()
+        val newLength = newSection.size - 3 + 4
+        newSection[1] = ((newSection[1].toInt() and 0xF0) or ((newLength ushr 8) and 0x0F)).toByte()
+        newSection[2] = newLength.toByte()
+        val crc = crc32Mpeg(newSection)
+        System.arraycopy(newSection, 0, packet, section, newSection.size)
+        var q = section + newSection.size
+        for (shift in intArrayOf(24, 16, 8, 0)) packet[q++] = (crc ushr shift).toByte()
+        while (q < PACKET) packet[q++] = 0xFF.toByte()
+        return packet
+    }
+
+    private fun crc32Mpeg(data: ByteArray): Int {
+        var crc = -1
+        for (byte in data) {
+            crc = crc xor ((byte.toInt() and 0xFF) shl 24)
+            repeat(8) { crc = if (crc < 0) (crc shl 1) xor 0x04C11DB7 else crc shl 1 }
+        }
+        return crc
     }
 
     private fun readPts(b: ByteArray, at: Int): Long =
@@ -179,7 +333,10 @@ internal object TsAudio {
         var at = first
         var index = 0
         while (at + PACKET <= ts.size) {
-            if (pid(ts, at) == segment.audioPid) {
+            val packetPid = pid(ts, at)
+            if (packetPid == segment.track.pmtPid && segment.codec != Codec.AAC) {
+                out.write(pmtAsAac(ts, at, segment.audioPid))
+            } else if (packetPid == segment.audioPid) {
                 if (startIdx < starts.size && starts[startIdx].first == index) {
                     val until = starts.getOrNull(startIdx + 1)?.second
                     val group = ArrayList<Frame>()

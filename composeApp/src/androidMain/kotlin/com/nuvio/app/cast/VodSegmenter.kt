@@ -1,0 +1,105 @@
+package com.nuvio.app.cast
+
+import java.io.ByteArrayOutputStream
+
+/**
+ * Cuts a film or episode into HLS segments of MPEG-TS, read on demand from a [Source] (on the phone: Android's
+ * MediaExtractor over the stream's link). Segment n holds the pictures whose group starts in [n*length, (n+1)*length)
+ * and the sound in that same span, so segments follow each other without gaps or overlap whatever the keyframes are,
+ * and the Cast device can jump to any of them.
+ *
+ * Plain Kotlin on purpose, so it can be tested without a device.
+ */
+internal class VodSegmenter(
+    private val source: Source,
+    private val durationUs: Long,
+    private val videoStreamType: Int,
+    private val audioStreamType: Int,
+    /** SPS/PPS (and VPS) in Annex-B, put in front of every keyframe. */
+    private val videoConfig: ByteArray?,
+    /** AAC's AudioSpecificConfig, to give each AAC frame its ADTS header; null for Dolby. */
+    private val aacConfig: ByteArray?,
+    private val segmentUs: Long = 4_000_000L,
+) {
+    class Sample(val video: Boolean, val timeUs: Long, val keyframe: Boolean, val data: ByteArray)
+
+    interface Source {
+        /** Goes to the keyframe at or before [timeUs]. */
+        fun seek(timeUs: Long)
+        /** The next sample of the picture or sound track, or null at the end. */
+        fun read(): Sample?
+    }
+
+    private companion object {
+        const val OFFSET = 90_000L // one second, so decode times never go below zero
+        const val READ_AHEAD_US = 30_000_000L
+    }
+
+    private val writer = TsWriter(videoStreamType, audioStreamType)
+    private var decodeDelay = 9_000L
+
+    val segmentCount: Int get() = ((durationUs + segmentUs - 1) / segmentUs).toInt().coerceAtLeast(1)
+
+    /** The HLS playlist; segment n is at "v/n.ts" next to it. */
+    fun playlist(): String = buildString {
+        append("#EXTM3U\n#EXT-X-VERSION:3\n")
+        append("#EXT-X-TARGETDURATION:").append((segmentUs / 1_000_000L) * 3).append('\n')
+        append("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n")
+        for (n in 0 until segmentCount) {
+            val length = minOf(segmentUs, durationUs - n * segmentUs).coerceAtLeast(1L)
+            append("#EXTINF:").append(String.format(java.util.Locale.ROOT, "%.3f", length / 1_000_000.0)).append(",\n")
+            append("v/").append(n).append(".ts\n")
+        }
+        append("#EXT-X-ENDLIST\n")
+    }
+
+    private fun ticks(us: Long) = us * 9 / 100 + OFFSET
+
+    fun segment(index: Int): ByteArray {
+        val start = index * segmentUs
+        val end = if (index >= segmentCount - 1) Long.MAX_VALUE else start + segmentUs
+        source.seek(start)
+        val pictures = ArrayList<Sample>()
+        val sounds = ArrayList<Sample>()
+        var inGroup = false
+        var videoDone = false
+        var audioDone = false
+        while (!(videoDone && audioDone)) {
+            val sample = source.read() ?: break
+            if (sample.video) {
+                if (videoDone) continue
+                if (sample.keyframe) {
+                    if (sample.timeUs >= end) { videoDone = true; continue }
+                    inGroup = index == 0 || sample.timeUs >= start
+                }
+                if (inGroup) pictures += sample
+            } else {
+                if (sample.timeUs >= end) audioDone = true
+                else if (index == 0 || sample.timeUs >= start) sounds += sample
+            }
+            if (end != Long.MAX_VALUE && sample.timeUs > end + READ_AHEAD_US) break
+        }
+
+        val (decodeTimes, delay) = TsWriter.decodeTimes(pictures.map { ticks(it.timeUs) }, decodeDelay)
+        decodeDelay = delay
+        val out = ByteArrayOutputStream(pictures.sumOf { it.data.size } + sounds.sumOf { it.data.size } * 2 + 64 * 1024)
+        writer.writeTables(out)
+        // Picture and sound in time order, as a player reads them.
+        var v = 0
+        var a = 0
+        while (v < pictures.size || a < sounds.size) {
+            val videoNext = a >= sounds.size || (v < pictures.size && decodeTimes[v] <= ticks(sounds[a].timeUs))
+            if (videoNext) {
+                val p = pictures[v]
+                writer.writeVideo(out, ticks(p.timeUs), decodeTimes[v], p.keyframe, TsWriter.annexB(p.data), videoConfig)
+                v++
+            } else {
+                val s = sounds[a]
+                val frame = if (aacConfig != null) TsWriter.adtsFor(aacConfig, s.data.size) + s.data else s.data
+                writer.writeAudio(out, ticks(s.timeUs), frame)
+                a++
+            }
+        }
+        return out.toByteArray()
+    }
+}

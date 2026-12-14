@@ -7,10 +7,10 @@ import android.util.Log
 import java.nio.ByteOrder
 
 /**
- * Gives a Cast device stereo sound for a live channel that sends 5.1 AAC. Each HLS segment passes through here on its
- * way from the provider: when its sound has more than two channels, the sound is decoded, folded into stereo and
- * encoded again as AAC, and put back in the segment; the picture is not touched. Segments that already have stereo
- * pass straight through.
+ * Gives a Cast device stereo AAC for a live channel that sends 5.1 AAC or Dolby (AC-3 / E-AC-3). Each HLS segment
+ * passes through here on its way from the provider: when its sound needs it, the sound is decoded (AAC by the
+ * phone's own decoder, Dolby by the app's FFmpeg decoder), folded into stereo, encoded again as AAC and put back in
+ * the segment; the picture is not touched. Segments that already have stereo AAC pass straight through.
  *
  * One per cast: the decoder and encoder carry on from one segment to the next, so the sound stays seamless.
  */
@@ -22,12 +22,14 @@ internal class StereoAudio {
     }
 
     private var decoder: MediaCodec? = null
+    private var dolby: androidx.media3.decoder.ffmpeg.NuvioFfmpegAudio? = null
+    private var codec: TsAudio.Codec? = null
     private var encoder: MediaCodec? = null
     private var sampleRateIndex = -1
     private var inputChannels = -1
     private var decodedChannels = 2
     private var lastInputPts = Long.MIN_VALUE
-    private var audioPid: Int? = null
+    private var track: TsAudio.Track? = null
     private val continuity = IntArray(1)
     private val pending = ArrayList<TsAudio.Frame>()
     private var failed = false
@@ -38,14 +40,14 @@ internal class StereoAudio {
     fun process(key: String, segment: ByteArray): ByteArray {
         recent[key]?.let { return it }
         if (failed) return segment
-        val parsed = TsAudio.parse(segment, audioPid) ?: return segment
-        if (parsed.channels <= 2) return segment
-        audioPid = parsed.audioPid
+        val parsed = TsAudio.parse(segment, track) ?: return segment
+        if (!parsed.needsStereo) return segment
+        track = parsed.track
         val result = runCatching {
             val frames = transcode(parsed)
             TsAudio.rebuild(segment, parsed, frames, continuity)
         }.getOrElse {
-            Log.w(TAG, "Couldn't turn the ${parsed.channels}-channel sound into stereo; sending it as it is", it)
+            Log.w(TAG, "Couldn't turn the ${parsed.codec} sound into stereo; sending it as it is", it)
             failed = true
             release()
             segment
@@ -58,14 +60,16 @@ internal class StereoAudio {
     private fun transcode(segment: TsAudio.Segment): List<TsAudio.Frame> {
         val first = segment.frames.first()
         val channels = segment.channels
-        val rateIndex = segment.sampleRateIndex
+        val rate = segment.sampleRate
+        val rateIndex = if (segment.codec == TsAudio.Codec.AAC) segment.sampleRateIndex else TsAudio.SAMPLE_RATES.indexOf(rate)
         // A new channel, a jump in time or another sound format: start over.
         val jumped = lastInputPts != Long.MIN_VALUE && (first.pts < lastInputPts - 90_000L || first.pts > lastInputPts + 5 * 90_000L)
-        if (decoder == null || channels != inputChannels || rateIndex != sampleRateIndex || jumped) {
+        if (encoder == null || segment.codec != codec || channels != inputChannels || rateIndex != sampleRateIndex || jumped) {
             release()
-            start(first.bytes, channels, rateIndex)
-            Log.i(TAG, "Sound is $channels channels at ${TsAudio.SAMPLE_RATES.getOrElse(rateIndex) { 0 }} Hz; sending stereo to the Cast device")
+            start(segment.codec, first.bytes, channels, rate, rateIndex)
+            Log.i(TAG, "Sound is ${segment.codec} at $rate Hz; sending stereo AAC to the Cast device")
         }
+        if (segment.codec != TsAudio.Codec.AAC) return transcodeDolby(segment)
         val dec = decoder!!
         for (frame in segment.frames) {
             val header = TsAudio.headerSize(frame.bytes)
@@ -91,8 +95,34 @@ internal class StereoAudio {
         return out
     }
 
-    private fun start(firstFrame: ByteArray, channels: Int, rateIndex: Int) {
-        val rate = TsAudio.SAMPLE_RATES.getOrElse(rateIndex) { 48000 }
+    /** Dolby: FFmpeg decodes (and folds to stereo), the phone's encoder makes AAC of it. */
+    private fun transcodeDolby(segment: TsAudio.Segment): List<TsAudio.Frame> {
+        val dec = dolby!!
+        for (frame in segment.frames) {
+            for ((timeUs, pcm) in dec.decode(frame.bytes, frame.pts * 100 / 9)) {
+                encode(TsAudio.downmix(pcm, dec.channels), timeUs)
+            }
+            lastInputPts = frame.pts
+        }
+        drainEncoder()
+        val out = ArrayList(pending)
+        pending.clear()
+        return out
+    }
+
+    private fun start(codec: TsAudio.Codec, firstFrame: ByteArray, channels: Int, rate: Int, rateIndex: Int) {
+        require(rateIndex >= 0) { "Unsupported sample rate $rate" }
+        this.codec = codec
+        if (codec != TsAudio.Codec.AAC) {
+            val mime = if (codec == TsAudio.Codec.AC3) "audio/ac3" else "audio/eac3"
+            check(androidx.media3.decoder.ffmpeg.NuvioFfmpegAudio.isAvailable(mime)) { "No FFmpeg decoder for $mime" }
+            dolby = androidx.media3.decoder.ffmpeg.NuvioFfmpegAudio(mime, rate, channels)
+            startEncoder(rate)
+            inputChannels = channels
+            sampleRateIndex = rateIndex
+            lastInputPts = Long.MIN_VALUE
+            return
+        }
         val profile = ((firstFrame[2].toInt() and 0xC0) ushr 6) + 1
         val config = byteArrayOf(
             ((profile shl 3) or (rateIndex ushr 1)).toByte(),
@@ -107,6 +137,14 @@ internal class StereoAudio {
             configure(decoderFormat, null, null, 0)
             start()
         }
+        startEncoder(rate)
+        inputChannels = channels
+        decodedChannels = channels
+        sampleRateIndex = rateIndex
+        lastInputPts = Long.MIN_VALUE
+    }
+
+    private fun startEncoder(rate: Int) {
         val encoderFormat = MediaFormat.createAudioFormat(MIME, rate, 2).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
             setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
@@ -116,10 +154,6 @@ internal class StereoAudio {
             configure(encoderFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             start()
         }
-        inputChannels = channels
-        decodedChannels = channels
-        sampleRateIndex = rateIndex
-        lastInputPts = Long.MIN_VALUE
     }
 
     /** Moves decoded sound into the encoder, and encoded sound into [pending]. */
@@ -193,8 +227,11 @@ internal class StereoAudio {
         runCatching { decoder?.release() }
         runCatching { encoder?.stop() }
         runCatching { encoder?.release() }
+        dolby?.release()
+        dolby = null
         decoder = null
         encoder = null
+        codec = null
         pending.clear()
         lastInputPts = Long.MIN_VALUE
     }

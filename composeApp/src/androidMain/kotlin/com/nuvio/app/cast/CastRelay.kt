@@ -42,6 +42,8 @@ object CastRelay {
         val liveTs: Boolean = false,
         /** Segments with 5.1 sound get stereo sound, for Cast receivers that stop on 5.1 (the Shield's). */
         val stereo: StereoAudio? = null,
+        /** A film or episode the phone turns into HLS itself (/vod.m3u8 and /v/N.ts). */
+        val vod: VodRemux? = null,
     )
 
     private val sessions = ConcurrentHashMap<String, Session>()
@@ -248,7 +250,29 @@ object CastRelay {
         server = null
     }
 
+    /** Shares a film or episode as an HLS stream the phone makes itself; returns its playlist's address. */
+    @Synchronized
+    fun shareVod(remux: VodRemux): String? {
+        val address = lanAddress() ?: return null
+        val socket = ensureServer(address)
+        val key = java.util.UUID.randomUUID().toString().replace("-", "").take(16)
+        val proxyBaseUrl = "http://${host}:${socket.localPort}/c/$key"
+        releaseSessions()
+        sessions[key] = Session(
+            key = key,
+            manifest = null,
+            upstream = CopyOnWriteArrayList(),
+            userAgent = DEFAULT_UA,
+            headers = emptyMap(),
+            proxyBaseUrl = proxyBaseUrl,
+            vod = remux,
+        )
+        Log.i(TAG, "VOD relay ready on $host:${socket.localPort}")
+        return "$proxyBaseUrl/vod.m3u8"
+    }
+
     private fun releaseSessions() {
+        sessions.values.forEach { it.vod?.release() }
         sessions.values.forEach { it.stereo?.release() }
         sessions.clear()
     }
@@ -280,6 +304,20 @@ object CastRelay {
         }
         val out = c.getOutputStream()
         if (request.startsWith("OPTIONS")) return@use simple(out, "204 No Content")
+        Regex("""^(GET|HEAD) /c/([0-9a-f]+)/(vod\.m3u8|v/(\d+)\.ts)[ ?]""").find(request)?.let { v ->
+            val remux = sessions[v.groupValues[2]]?.vod ?: return@use simple(out, "404 Not Found")
+            val head = v.groupValues[1] == "HEAD"
+            if (v.groupValues[3] == "vod.m3u8") {
+                return@use simple(out, "200 OK", "application/vnd.apple.mpegurl", remux.playlist().toByteArray().takeUnless { head })
+            }
+            if (head) return@use simple(out, "200 OK", "video/mp2t")
+            val index = v.groupValues[4].toInt()
+            val body = runCatching { remux.segment(index) }.getOrElse {
+                Log.w(TAG, "VOD segment $index failed", it)
+                return@use simple(out, "500 Internal Server Error")
+            }
+            return@use simple(out, "200 OK", "video/mp2t", body.takeUnless { head })
+        }
         val m = Regex("""^(GET|HEAD) /c/([0-9a-f]+)/(m\.mpd|live\.ts|s/(\d+)(/[^ ?]*)?(\?[^ ]*)?) """).find(request) ?: return@use simple(out, "404 Not Found")
         val session = sessions[m.groupValues[2]] ?: return@use simple(out, "404 Not Found")
         val head = m.groupValues[1] == "HEAD"
@@ -494,6 +532,9 @@ object CastRelay {
             val trimmed = line.trim()
             when {
                 trimmed.isEmpty() -> line
+                // The sound becomes stereo AAC on the way, so the playlist mustn't announce Dolby any more.
+                trimmed.startsWith("#EXT-X-STREAM-INF") && session.stereo != null ->
+                    Regex("(?i)\\b(ac-3|ec-3|mp4a\\.a5|mp4a\\.a6)\\b").replace(line, "mp4a.40.2")
                 trimmed.startsWith("#") -> Regex("URI=\"([^\"]+)\"").replace(line) { m -> "URI=\"${relay(m.groupValues[1])}\"" }
                 else -> relay(trimmed)
             }
