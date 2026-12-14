@@ -20,6 +20,8 @@ data class CastLoad(
     /** Subtitles the phone has links for (from add-ons), and the one switched on there, if any. */
     val subtitles: List<CastSubtitle> = emptyList(),
     val subtitleUrl: String? = null,
+    /** The language of the film's own subtitle track switched on on the phone, if one is. */
+    val builtInSubtitleLanguage: String? = null,
 )
 
 /** A subtitle file the Cast device can be given. */

@@ -53,6 +53,65 @@ internal class TsWriter(private val videoStreamType: Int, private val audioStrea
             return out.toByteArray()
         }
 
+        /**
+         * The picture's codec as HLS names it, read from its SPS ([config] in Annex-B): avc1.PPCCLL for H.264,
+         * hvc1.P.C.TL.B for HEVC. Null when it can't be read; the playlist then leaves CODECS out.
+         */
+        fun hlsCodec(videoType: Int, config: ByteArray?): String? = runCatching {
+            config ?: return null
+            val nals = splitAnnexB(config)
+            if (videoType == H264) {
+                val sps = nals.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 7 } ?: return null
+                return String.format(java.util.Locale.ROOT, "avc1.%02X%02X%02X", sps[1].toInt() and 0xFF, sps[2].toInt() and 0xFF, sps[3].toInt() and 0xFF)
+            }
+            val sps = nals.firstOrNull { it.size > 2 && ((it[0].toInt() shr 1) and 0x3F) == 33 } ?: return null
+            val rbsp = ArrayList<Byte>()
+            var zeros = 0
+            for (i in 2 until sps.size) {
+                val b = sps[i].toInt() and 0xFF
+                if (zeros >= 2 && b == 3) { zeros = 0; continue }
+                zeros = if (b == 0) zeros + 1 else 0
+                rbsp += sps[i]
+            }
+            if (rbsp.size < 13) return null
+            val b = rbsp.map { it.toInt() and 0xFF }
+            // b[0]: VPS id, sub-layers, nesting. Then profile_tier_level: space/tier/profile, 32 compatibility
+            // flags, 48 constraint bits, level.
+            val space = b[1] shr 6
+            val tier = (b[1] shr 5) and 1
+            val profile = b[1] and 0x1F
+            val flags = (b[2].toLong() shl 24) or (b[3].toLong() shl 16) or (b[4].toLong() shl 8) or b[5].toLong()
+            var reversed = 0L
+            for (bit in 0 until 32) if ((flags shr bit) and 1L == 1L) reversed = reversed or (1L shl (31 - bit))
+            val constraints = b.subList(6, 12).toMutableList()
+            while (constraints.isNotEmpty() && constraints.last() == 0) constraints.removeAt(constraints.size - 1)
+            val level = b[12]
+            buildString {
+                append("hvc1.")
+                if (space > 0) append('A' + space - 1)
+                append(profile).append('.').append(java.lang.Long.toHexString(reversed).uppercase())
+                append('.').append(if (tier == 1) 'H' else 'L').append(level)
+                constraints.forEach { append('.').append(String.format(java.util.Locale.ROOT, "%X", it)) }
+            }
+        }.getOrNull()
+
+        /** The NAL units of Annex-B [data], without their start codes. */
+        fun splitAnnexB(data: ByteArray): List<ByteArray> {
+            val starts = ArrayList<Pair<Int, Int>>() // where a start code is, and where its NAL unit begins
+            var i = 0
+            while (i + 2 < data.size) {
+                if (data[i].toInt() == 0 && data[i + 1].toInt() == 0 && data[i + 2].toInt() == 1) {
+                    val at = if (i > 0 && data[i - 1].toInt() == 0) i - 1 else i
+                    starts += at to i + 3
+                    i += 3
+                } else i++
+            }
+            return starts.mapIndexed { n, (_, begin) ->
+                val end = starts.getOrNull(n + 1)?.first ?: data.size
+                data.copyOfRange(begin, maxOf(begin, end))
+            }
+        }
+
         /** An ADTS header (7 bytes) for [rawSize] bytes of AAC described by an AudioSpecificConfig ([config]). */
         fun adtsFor(config: ByteArray, rawSize: Int): ByteArray {
             var objectType = (config[0].toInt() and 0xF8) ushr 3

@@ -111,6 +111,7 @@ object CastController {
     @Volatile private var currentRemux: VodRemux? = null
     @Volatile private var lastRequest: CastLoad? = null
     @Volatile private var languageApplied = false
+    @Volatile private var subtitleApplied = false
     /** The link and type last given to the device, to send again with subtitles. */
     @Volatile private var lastSent: Pair<String, String>? = null
 
@@ -365,6 +366,7 @@ object CastController {
         if (client(ctx) == null) return false
         lastRequest = req
         languageApplied = false
+        subtitleApplied = false
         // Working out the link may ask the provider first, so it runs off the main thread; the device is told on it.
         worker.execute {
             val (castUrl, mime) = runCatching { googleCastSourceFor(req) }
@@ -479,6 +481,16 @@ object CastController {
         val subtitles = textTracks.map { it.id to (it.name?.takeIf { n -> n.isNotBlank() } ?: it.language ?: "Subtitles") }
             .ifEmpty { lastRequest?.takeIf { !it.live }?.subtitles.orEmpty().mapIndexed { i, sub -> (SUBTITLE_ID_BASE + i) to sub.label } }
         val activeSubtitle = status?.activeTrackIds?.toList()?.firstOrNull { id -> textTracks.any { it.id == id } }
+        // The film's own subtitles, which the device lists from the playlist: the one on on the phone, on here too (once).
+        if (!subtitleApplied && textTracks.isNotEmpty() && status != null) {
+            subtitleApplied = true
+            Log.i(TAG, "Device subtitle tracks: " + textTracks.joinToString { "${it.id}:${it.name}/${it.language}" } + " active=$activeSubtitle")
+            val wanted = VodRemux.normalizeLanguage(lastRequest?.builtInSubtitleLanguage)
+            if (activeSubtitle == null && wanted != null && lastRequest?.subtitleUrl == null) {
+                textTracks.firstOrNull { VodRemux.normalizeLanguage(it.language) == wanted || VodRemux.normalizeLanguage(it.name) == wanted }
+                    ?.let { CastHost.selectSubtitle?.invoke(it.id) }
+            }
+        }
         val session = context?.sessionManager?.currentCastSession
         if (status != null && status.playerState != lastState) {
             lastState = status.playerState

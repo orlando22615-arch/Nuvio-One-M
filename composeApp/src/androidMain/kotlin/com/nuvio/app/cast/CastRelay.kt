@@ -42,7 +42,7 @@ object CastRelay {
         val liveTs: Boolean = false,
         /** Segments with 5.1 sound get stereo sound, for Cast receivers that stop on 5.1 (the Shield's). */
         val stereo: StereoAudio? = null,
-        /** A film or episode the phone turns into HLS itself (/vod.m3u8 and /v/N.ts). */
+        /** A film or episode the phone turns into HLS itself (/vod.m3u8, /v.m3u8, /v/N.ts and its subtitles /tT...). */
         val vod: VodRemux? = null,
     )
 
@@ -328,11 +328,31 @@ object CastRelay {
                 ?: return@use simple(out, "404 Not Found")
             return@use simple(out, "200 OK", "text/vtt; charset=utf-8", vtt.takeUnless { t.groupValues[1] == "HEAD" })
         }
-        Regex("""^(GET|HEAD) /c/([0-9a-f]+)/(vod\.m3u8|v/(\d+)\.ts)[ ?]""").find(request)?.let { v ->
+        // A film's own subtitles: per track a playlist (tT.m3u8) and WebVTT segments (tT/N.vtt) of the same spans.
+        Regex("""^(GET|HEAD) /c/([0-9a-f]+)/t(\d+)(\.m3u8|/(\d+)\.vtt)[ ?]""").find(request)?.let { t ->
+            val remux = sessions[t.groupValues[2]]?.vod ?: return@use simple(out, "404 Not Found")
+            val head = t.groupValues[1] == "HEAD"
+            val track = t.groupValues[3].toInt()
+            if (t.groupValues[4] == ".m3u8") {
+                val list = remux.textPlaylist(track) ?: return@use simple(out, "404 Not Found")
+                return@use simple(out, "200 OK", "application/vnd.apple.mpegurl", list.toByteArray().takeUnless { head })
+            }
+            if (head) return@use simple(out, "200 OK", "text/vtt; charset=utf-8")
+            val index = t.groupValues[5].toInt()
+            val vtt = runCatching { remux.textSegment(track, index) }.getOrElse {
+                Log.w(TAG, "VOD subtitle segment $index of track $track failed", it)
+                return@use simple(out, "500 Internal Server Error")
+            } ?: return@use simple(out, "404 Not Found")
+            return@use simple(out, "200 OK", "text/vtt; charset=utf-8", vtt.toByteArray())
+        }
+        Regex("""^(GET|HEAD) /c/([0-9a-f]+)/(vod\.m3u8|v\.m3u8|v/(\d+)\.ts)[ ?]""").find(request)?.let { v ->
             val remux = sessions[v.groupValues[2]]?.vod ?: return@use simple(out, "404 Not Found")
             val head = v.groupValues[1] == "HEAD"
             if (v.groupValues[3] == "vod.m3u8") {
                 return@use simple(out, "200 OK", "application/vnd.apple.mpegurl", remux.playlist().toByteArray().takeUnless { head })
+            }
+            if (v.groupValues[3] == "v.m3u8") {
+                return@use simple(out, "200 OK", "application/vnd.apple.mpegurl", remux.mediaPlaylist().toByteArray().takeUnless { head })
             }
             if (head) return@use simple(out, "200 OK", "video/mp2t")
             val index = v.groupValues[4].toInt()

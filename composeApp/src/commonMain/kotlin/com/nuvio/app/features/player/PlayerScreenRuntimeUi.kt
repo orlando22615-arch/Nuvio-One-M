@@ -531,6 +531,8 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
                             audioPosition = audioTracks.indexOfFirst { it.index == selectedAudioIndex },
                             subtitles = castSubtitles,
                             subtitleUrl = selectedAddonSubtitle?.url?.takeIf { useCustomSubtitles },
+                            builtInSubtitleLanguage = subtitleTracks.firstOrNull { it.index == selectedSubtitleIndex }
+                                ?.takeIf { !useCustomSubtitles }?.let { it.language ?: it.label },
                         )
                     ) == true
                     if (!sent) com.nuvio.app.features.cast.CastHost.stop?.invoke()

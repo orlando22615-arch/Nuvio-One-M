@@ -21,7 +21,8 @@ internal class VodSegmenter(
     private val aacConfig: ByteArray?,
     private val segmentUs: Long = 4_000_000L,
 ) {
-    class Sample(val video: Boolean, val timeUs: Long, val keyframe: Boolean, val data: ByteArray)
+    /** A sample of the picture, the sound, or (with [text] its track number) a subtitle track. */
+    class Sample(val video: Boolean, val timeUs: Long, val keyframe: Boolean, val data: ByteArray, val text: Int = -1)
 
     interface Source {
         /** Goes to the keyframe at or before [timeUs]. */
@@ -33,24 +34,59 @@ internal class VodSegmenter(
     private companion object {
         const val OFFSET = 90_000L // one second, so decode times never go below zero
         const val READ_AHEAD_US = 30_000_000L
+        const val MAX_LINE_US = 7_000_000L
     }
 
     private val writer = TsWriter(videoStreamType, audioStreamType)
     private var decodeDelay = 9_000L
 
+    /**
+     * The subtitle samples read while making each segment (all text tracks), with the ones just after it, so a
+     * line's end is known. Small, so kept for the whole film.
+     */
+    private val texts = java.util.concurrent.ConcurrentHashMap<Int, List<Sample>>()
+
+    /** The subtitle samples of segment [index], or null when that segment hasn't been made yet. */
+    fun textsOf(index: Int): List<Sample>? = texts[index]
+
     val segmentCount: Int get() = ((durationUs + segmentUs - 1) / segmentUs).toInt().coerceAtLeast(1)
 
     /** The HLS playlist; segment n is at "v/n.ts" next to it. */
-    fun playlist(): String = buildString {
+    fun playlist(): String = playlist("v/", ".ts")
+
+    /** The HLS playlist of a subtitle track: segment n is at "[dir]n.vtt", the same spans as the picture's. */
+    fun playlist(dir: String, extension: String): String = buildString {
         append("#EXTM3U\n#EXT-X-VERSION:3\n")
         append("#EXT-X-TARGETDURATION:").append((segmentUs / 1_000_000L) * 3).append('\n')
         append("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n")
         for (n in 0 until segmentCount) {
             val length = minOf(segmentUs, durationUs - n * segmentUs).coerceAtLeast(1L)
             append("#EXTINF:").append(String.format(java.util.Locale.ROOT, "%.3f", length / 1_000_000.0)).append(",\n")
-            append("v/").append(n).append(".ts\n")
+            append(dir).append(n).append(extension).append('\n')
         }
         append("#EXT-X-ENDLIST\n")
+    }
+
+    /**
+     * Segment [index] of subtitle [track] as WebVTT, from the samples read for that segment ([textsOf]); times are
+     * mapped onto the TS segments' clock. A line ends where the track's next sample starts (3GPP text marks ends with
+     * an empty sample), at most [MAX_LINE_US] on.
+     */
+    fun vttSegment(index: Int, track: Int, mime: String, samples: List<Sample>): String = buildString {
+        append("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:").append(OFFSET).append(",LOCAL:00:00:00.000\n\n")
+        val start = if (index == 0) Long.MIN_VALUE else index * segmentUs
+        val end = if (index >= segmentCount - 1) Long.MAX_VALUE else (index + 1) * segmentUs
+        // Neighbouring segments read some of the same samples: each once.
+        val own = samples.filter { it.text == track }.distinctBy { it.timeUs }.sortedBy { it.timeUs }
+        own.forEachIndexed { i, sample ->
+            if (sample.timeUs < start || sample.timeUs >= end) return@forEachIndexed
+            val text = SubtitleText.decode(mime, sample.data) ?: return@forEachIndexed
+            val next = own.getOrNull(i + 1)?.timeUs ?: Long.MAX_VALUE
+            val until = minOf(next, sample.timeUs + MAX_LINE_US, durationUs)
+            if (until <= sample.timeUs) return@forEachIndexed
+            append(SubtitleText.clock(sample.timeUs)).append(" --> ").append(SubtitleText.clock(until)).append('\n')
+            append(text).append("\n\n")
+        }
     }
 
     /**
@@ -69,12 +105,17 @@ internal class VodSegmenter(
         source.seek(start)
         val pictures = ArrayList<Sample>()
         val heard = ArrayList<Sample>()
+        val read = ArrayList<Sample>()
         var inGroup = false
         var firstKey = -1L // first keyframe in [start, end): where this segment's sound starts
         var nextKey = -1L // first keyframe at or after end: where the next segment's sound starts
         var videoDone = false
         while (true) {
             val sample = source.read() ?: break
+            if (sample.text >= 0) {
+                read += sample
+                continue
+            }
             if (sample.video) {
                 if (videoDone) continue
                 if (sample.keyframe) {
@@ -97,6 +138,7 @@ internal class VodSegmenter(
         val soundStart = if (index == 0) Long.MIN_VALUE else soundBoundary(start, firstKey)
         val soundEnd = if (end == Long.MAX_VALUE) Long.MAX_VALUE else soundBoundary(end, nextKey)
         val sounds = heard.filter { it.timeUs >= soundStart && it.timeUs < soundEnd }
+        texts[index] = read
 
         val (decodeTimes, delay) = TsWriter.decodeTimes(pictures.map { ticks(it.timeUs) }, decodeDelay)
         decodeDelay = delay
