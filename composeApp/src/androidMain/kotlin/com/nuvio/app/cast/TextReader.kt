@@ -29,6 +29,8 @@ internal interface TextReader {
     fun read(buffer: ByteBuffer): Int
     fun advance()
     fun release()
+    /** The keyframe times the file lists (an MKV's cues), or null. */
+    val keyframeTimesUs: LongArray? get() = null
 
     companion object {
         /** Android's own reader (MP4). */
@@ -71,6 +73,13 @@ internal interface TextReader {
                 override fun read(buffer: ByteBuffer) = extractor.readSampleData(buffer, 0)
                 override fun advance() { extractor.advance() }
                 override fun release() = extractor.release()
+                // Media3 keeps the cues in its seek map, which MediaExtractorCompat doesn't hand out: read it there.
+                override val keyframeTimesUs: LongArray? get() = runCatching {
+                    val field = MediaExtractorCompat::class.java.declaredFields
+                        .first { androidx.media3.extractor.SeekMap::class.java.isAssignableFrom(it.type) }
+                    field.isAccessible = true
+                    (field.get(extractor) as? androidx.media3.extractor.ChunkIndex)?.timesUs?.copyOf()
+                }.getOrNull()
             }
         }
 

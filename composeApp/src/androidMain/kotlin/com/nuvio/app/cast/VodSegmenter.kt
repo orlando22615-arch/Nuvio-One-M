@@ -23,6 +23,12 @@ internal class VodSegmenter(
     /** Waits before reading again after the link dropped (a test passes a no-op). */
     private val pause: (Long) -> Unit = { Thread.sleep(it) },
     private val log: (String) -> Unit = {},
+    /**
+     * The film's keyframe times when the file lists them (an MKV's cues). Segments then start exactly on keyframes,
+     * at least [segmentUs] apart, so each segment's picture and sound cover just what the playlist says. Without
+     * them segments are [segmentUs] each, which a player only keeps in step when keyframes are close together.
+     */
+    keyframesUs: LongArray? = null,
 ) {
     /** A sample of the picture, the sound, or (with [text] its track number) a subtitle track. */
     class Sample(val video: Boolean, val timeUs: Long, val keyframe: Boolean, val data: ByteArray, val text: Int = -1)
@@ -69,7 +75,27 @@ internal class VodSegmenter(
     /** The subtitle samples of segment [index], or null when that segment hasn't been made yet. */
     fun textsOf(index: Int): List<Sample>? = texts[index]
 
-    val segmentCount: Int get() = ((durationUs + segmentUs - 1) / segmentUs).toInt().coerceAtLeast(1)
+    /** Where each segment starts, on keyframes; null: every [segmentUs]. */
+    private val starts: LongArray? = keyframesUs?.let { keys ->
+        val out = ArrayList<Long>()
+        out += 0L
+        for (key in keys.sorted()) {
+            if (key >= durationUs - segmentUs / 2) break
+            if (key - out.last() >= segmentUs) out += key
+        }
+        out.toLongArray().takeIf { it.size > 1 }
+    }
+
+    /** How far a keyframe may lie from a listed one and still count as it (the lists round to the millisecond). */
+    private val slack = if (starts != null) 50_000L else 0L
+
+    val segmentCount: Int = starts?.size ?: ((durationUs + segmentUs - 1) / segmentUs).toInt().coerceAtLeast(1)
+
+    /** Whether segments follow the film's keyframes. */
+    val onKeyframes: Boolean get() = starts != null
+
+    fun startOf(index: Int): Long = starts?.get(index) ?: (index * segmentUs)
+    fun endOf(index: Int): Long = if (index >= segmentCount - 1) durationUs else startOf(index + 1)
 
     /** The HLS playlist; segment n is at "v/n.ts" next to it. */
     fun playlist(): String = playlist("v/", ".ts")
@@ -77,11 +103,13 @@ internal class VodSegmenter(
     /** The HLS playlist of a subtitle track: segment n is at "[dir]n.vtt", the same spans as the picture's. */
     fun playlist(dir: String, extension: String): String = buildString {
         append("#EXTM3U\n#EXT-X-VERSION:3\n")
-        append("#EXT-X-TARGETDURATION:").append((segmentUs / 1_000_000L) * 3).append('\n')
+        val longest = (0 until segmentCount).maxOf { endOf(it) - startOf(it) }
+        append("#EXT-X-TARGETDURATION:").append(maxOf((segmentUs / 1_000_000L) * 3, longest / 1_000_000L + 1)).append('\n')
         append("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n")
         for (n in 0 until segmentCount) {
-            val length = minOf(segmentUs, durationUs - n * segmentUs).coerceAtLeast(1L)
-            append("#EXTINF:").append(String.format(java.util.Locale.ROOT, "%.3f", length / 1_000_000.0)).append(",\n")
+            // Ends rounded, not lengths, so the playlist's clock never drifts from the film's over many segments.
+            val ms = ((endOf(n) + 500) / 1000 - (startOf(n) + 500) / 1000).coerceAtLeast(1L)
+            append("#EXTINF:").append(String.format(java.util.Locale.ROOT, "%.3f", ms / 1000.0)).append(",\n")
             append(dir).append(n).append(extension).append('\n')
         }
         append("#EXT-X-ENDLIST\n")
@@ -101,8 +129,8 @@ internal class VodSegmenter(
         decode: (String, Sample) -> Pair<String, Long?>? = { m, s -> SubtitleText.decode(m, s.data)?.let { it to SubtitleText.durationOf(m, s.data) } },
     ): String = buildString {
         append("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:").append(OFFSET).append(",LOCAL:00:00:00.000\n\n")
-        val start = if (index == 0) Long.MIN_VALUE else index * segmentUs
-        val end = if (index >= segmentCount - 1) Long.MAX_VALUE else (index + 1) * segmentUs
+        val start = if (index == 0) Long.MIN_VALUE else startOf(index)
+        val end = if (index >= segmentCount - 1) Long.MAX_VALUE else startOf(index + 1)
         // Neighbouring segments read some of the same samples: each once.
         val own = samples.filter { it.text == track }.distinctBy { it.timeUs }.sortedBy { it.timeUs }
         own.forEachIndexed { i, sample ->
@@ -123,7 +151,7 @@ internal class VodSegmenter(
      * the same way, so the sound has no gaps or overlap.
      */
     private fun soundBoundary(segmentStart: Long, keyframe: Long): Long =
-        if (keyframe >= segmentStart && keyframe < segmentStart + segmentUs) keyframe else segmentStart
+        if (keyframe >= segmentStart - slack && keyframe < segmentStart + segmentUs) keyframe else segmentStart
 
     private fun ticks(us: Long) = us * 9 / 100 + OFFSET
 
@@ -146,15 +174,15 @@ internal class VodSegmenter(
     }
 
     private fun make(index: Int): Pair<ByteArray, Boolean> {
-        val start = index * segmentUs
-        val end = if (index >= segmentCount - 1) Long.MAX_VALUE else start + segmentUs
+        val start = startOf(index)
+        val end = if (index >= segmentCount - 1) Long.MAX_VALUE else startOf(index + 1)
         // The segment after the last one: its first group was read already, so go on from there without a jump.
-        val from = if (index == historyNext) history.indexOfLast { it.video && it.keyframe && it.timeUs <= start } else -1
+        val from = if (index == historyNext) history.indexOfLast { it.video && it.keyframe && it.timeUs <= start + slack } else -1
         // Sound and subtitles of this segment can lie in the file just before its keyframe: those are taken along.
         val replay = if (from >= 0) history.filterIndexed { i, s -> i >= from || (!s.video && s.timeUs >= history[from].timeUs) }.iterator() else null
         // Should this read fail halfway, the next try doesn't go on from the wrong place.
         historyNext = -1
-        if (replay == null) source.seek(start)
+        if (replay == null) source.seek(start + slack)
         val all = ArrayList<Sample>()
         val pictures = ArrayList<Sample>()
         val heard = ArrayList<Sample>()
@@ -177,9 +205,9 @@ internal class VodSegmenter(
             if (sample.video) {
                 if (videoDone) continue
                 if (sample.keyframe) {
-                    if (sample.timeUs >= end) { videoDone = true; nextKey = sample.timeUs; continue }
-                    inGroup = index == 0 || sample.timeUs >= start
-                    if (inGroup && firstKey < 0 && sample.timeUs >= start) firstKey = sample.timeUs
+                    if (sample.timeUs >= end - slack) { videoDone = true; nextKey = sample.timeUs; continue }
+                    inGroup = index == 0 || sample.timeUs >= start - slack
+                    if (inGroup && firstKey < 0 && sample.timeUs >= start - slack) firstKey = sample.timeUs
                 }
                 if (inGroup) pictures += sample
             } else {
@@ -204,8 +232,9 @@ internal class VodSegmenter(
         // What was read before but not needed this time still comes before the reader's place: kept for the next.
         replay?.forEachRemaining { all += it }
         history = all
-        lastInfo = "${pictures.size} pictures" +
+        lastInfo = "starts ${start / 1000} ms, ${pictures.size} pictures" +
             (if (pictures.isEmpty()) "" else " ${pictures.first().timeUs / 1000} to ${pictures.last().timeUs / 1000} ms") +
+            ", sound from ${sounds.firstOrNull()?.timeUs?.div(1000)} ms" +
             (if (replay == null) ", jumped" else ", read on")
         historyNext = if (complete && !ended) index + 1 else -1
 

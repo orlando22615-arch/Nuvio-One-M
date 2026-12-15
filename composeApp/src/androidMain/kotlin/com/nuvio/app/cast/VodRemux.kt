@@ -84,7 +84,8 @@ internal class VodRemux private constructor(
             Log.w(TAG, "VOD segment $index ($description) cut short: the link kept dropping (${out.size / 1024} kB in $took ms)")
             return out
         }
-        if (index < 3 || index % 50 == 0 || took > 5_000) Log.i(TAG, "VOD segment $index ($description): ${out.size / 1024} kB in $took ms, ${segmenter.lastInfo}")
+        // Every segment for now: where each starts is what keeps a jump in step.
+        Log.i(TAG, "VOD segment $index ($description): ${out.size / 1024} kB in $took ms, ${segmenter.lastInfo}")
         made[index] = out
         return out
     }
@@ -95,8 +96,8 @@ internal class VodRemux private constructor(
         require(index in 0 until segmenter.segmentCount) { "No segment $index" }
         if (openTextReader != null) {
             synchronized(vttMade) { vttMade["$track/$index"] }?.let { return it }
-            val start = index * segmentUs
-            val end = minOf(start + segmentUs, durationUs)
+            val start = segmenter.startOf(index)
+            val end = segmenter.endOf(index)
             val started = System.currentTimeMillis()
             val samples = readTexts(track, start, end, abandoned)
             var failed = 0
@@ -258,13 +259,13 @@ internal class VodRemux private constructor(
         ): VodRemux? {
             var opened: TextReader? = null
             return runCatching {
-                // An MKV with subtitles is read whole with Media3's reader: Android's doesn't list them, and reading
-                // them over a second link fails with providers that allow few links at once (and slows the picture).
+                // An MKV is read whole with Media3's reader: it lists the subtitles (Android's doesn't), which are then
+                // read along over the same link (a second link fails with providers that allow few at once), and the
+                // keyframes from the file's cues, so segments can start on them.
                 val media3 = if (containerMime == "video/x-matroska") runCatching { TextReader.media3(url, headers) }
                     .onFailure { Log.w(TAG, "Couldn't open the MKV with Media3's reader: ${it::class.simpleName}") }.getOrNull() else null
-                val alongside = media3 != null && (0 until media3.trackCount).any { isText(media3.format(it)) }
-                if (media3 != null && !alongside) media3.release()
-                val extractor = if (alongside) media3!! else TextReader.platform(url, headers)
+                val alongside = media3 != null
+                val extractor = media3 ?: TextReader.platform(url, headers)
                 opened = extractor
                 var video = -1
                 var videoType = 0
@@ -377,10 +378,16 @@ internal class VodRemux private constructor(
                     VodRemux.TextTrack(track, mime, language, if (same > 0) "$base (${same + 1})" else base)
                 }
                 val codec = TsWriter.hlsCodec(videoType, config)
+                val keyframes = extractor.keyframeTimesUs
+                val segmenter = VodSegmenter(source, durationUs, videoType, audio.type, config, aacConfig, log = { Log.w(TAG, "VOD $it") }, keyframesUs = keyframes)
+                Log.i(TAG, "VOD segments: ${segmenter.segmentCount}, " + if (segmenter.onKeyframes) {
+                    val gaps = keyframes!!.sorted().zipWithNext { a, b -> b - a }
+                    "on the film's keyframes (${keyframes.size} listed, up to ${(gaps.maxOrNull() ?: 0) / 1000} ms apart)"
+                } else "every ${segmenter.segmentUs / 1000} ms (no keyframe list${keyframes?.let { ", ${it.size} listed" } ?: ""})")
                 if (textTracks.isNotEmpty()) Log.i(TAG, "VOD subtitles for the Cast device: ${textTracks.map { it.name }}, codec=$codec")
                 VodRemux(
                     extractor,
-                    VodSegmenter(source, durationUs, videoType, audio.type, config, aacConfig, log = { Log.w(TAG, "VOD $it") }),
+                    segmenter,
                     description, choices, audio.track, textTracks, codec,
                     if (textTracks.isEmpty() || alongside) null else { { TextReader.platform(url, headers) } },
                 )
