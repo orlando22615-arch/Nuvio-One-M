@@ -49,6 +49,10 @@ internal class VodSegmenter(
     private var history: List<Sample> = emptyList()
     private var historyNext = -1
 
+    /** What the last segment holds, for the log: its pictures, their times, and whether the reader jumped. */
+    @Volatile var lastInfo = ""
+        private set
+
     /** Whether the last segment made was read whole (false: the link kept dropping, and it was cut short). */
     @Volatile var lastComplete = true
         private set
@@ -182,9 +186,11 @@ internal class VodSegmenter(
                 heard += sample
             }
             if (end == Long.MAX_VALUE) continue
-            // Done once the next segment's start is known and the sound has got past it.
+            // Done once the next segment's start is known and the sound has got past it. A group of pictures this
+            // segment started is read to its end, however long (films with keyframes 10 s apart): the following
+            // segments carry no pictures of their own until the next keyframe.
             val soundEnd = soundBoundary(end, nextKey)
-            if ((videoDone || sample.timeUs > end + segmentUs) && heard.isNotEmpty() && heard.last().timeUs >= soundEnd) break
+            if ((videoDone || (!inGroup && sample.timeUs > end + segmentUs)) && heard.isNotEmpty() && heard.last().timeUs >= soundEnd) break
             if (sample.timeUs > end + READ_AHEAD_US) break
         }
         // Sound starts and ends where the pictures' groups do, so both tracks of a segment cover the same time
@@ -195,7 +201,12 @@ internal class VodSegmenter(
         // The file ended for the reader well before the film does: the link dropped.
         val complete = !(ended && end != Long.MAX_VALUE && lastTime < durationUs - 2 * segmentUs)
         if (complete || texts[index] == null) texts[index] = read
+        // What was read before but not needed this time still comes before the reader's place: kept for the next.
+        replay?.forEachRemaining { all += it }
         history = all
+        lastInfo = "${pictures.size} pictures" +
+            (if (pictures.isEmpty()) "" else " ${pictures.first().timeUs / 1000} to ${pictures.last().timeUs / 1000} ms") +
+            (if (replay == null) ", jumped" else ", read on")
         historyNext = if (complete && !ended) index + 1 else -1
 
         val (decodeTimes, delay) = TsWriter.decodeTimes(pictures.map { ticks(it.timeUs) }, decodeDelay)

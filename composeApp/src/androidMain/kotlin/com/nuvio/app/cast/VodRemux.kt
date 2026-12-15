@@ -84,7 +84,7 @@ internal class VodRemux private constructor(
             Log.w(TAG, "VOD segment $index ($description) cut short: the link kept dropping (${out.size / 1024} kB in $took ms)")
             return out
         }
-        if (index < 3 || index % 50 == 0 || took > 5_000) Log.i(TAG, "VOD segment $index ($description): ${out.size / 1024} kB in $took ms")
+        if (index < 3 || index % 50 == 0 || took > 5_000) Log.i(TAG, "VOD segment $index ($description): ${out.size / 1024} kB in $took ms, ${segmenter.lastInfo}")
         made[index] = out
         return out
     }
