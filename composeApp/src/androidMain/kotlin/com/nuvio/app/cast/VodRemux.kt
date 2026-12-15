@@ -95,7 +95,8 @@ internal class VodRemux private constructor(
             }
             val lines = Regex(" --> ").findAll(vtt).count()
             Log.i(TAG, "VOD subtitles track $track segment $index: ${samples.size} samples, $lines lines, $failed not readable, ${System.currentTimeMillis() - started} ms")
-            synchronized(vttMade) { vttMade["$track/$index"] = vtt }
+            // An empty read may be a dropped link: kept only when something was read.
+            if (samples.isNotEmpty()) synchronized(vttMade) { vttMade["$track/$index"] = vtt }
             return vtt
         }
         return synchronized(this) {

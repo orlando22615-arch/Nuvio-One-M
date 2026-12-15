@@ -450,6 +450,9 @@ object CastRelay {
             val contentType = when {
                 hlsBody != null -> "application/vnd.apple.mpegurl"
                 dashBody != null -> "application/dash+xml"
+                // A TV wants a video type, also when the source says something general such as octet-stream.
+                session.dlna && r.isSuccessful && !r.header("Content-Type").orEmpty().startsWith("video/", true) ->
+                    if (suffix.endsWith(".mkv")) "video/x-mkv" else "video/mp4"
                 else -> r.header("Content-Type")
             }
             contentType?.let { h.append("Content-Type: $it\r\n") }
