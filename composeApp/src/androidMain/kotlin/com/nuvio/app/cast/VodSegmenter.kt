@@ -42,6 +42,13 @@ internal class VodSegmenter(
         const val RETRY_WAIT_MS = 1_500L
     }
 
+    /**
+     * Every sample the last segment read, in the order read, and the segment that may go on from it: reading straight
+     * on, rather than jumping back, keeps one link to the provider instead of opening a new one for every segment.
+     */
+    private var history: List<Sample> = emptyList()
+    private var historyNext = -1
+
     /** Whether the last segment made was read whole (false: the link kept dropping, and it was cut short). */
     @Volatile var lastComplete = true
         private set
@@ -137,7 +144,11 @@ internal class VodSegmenter(
     private fun make(index: Int): Pair<ByteArray, Boolean> {
         val start = index * segmentUs
         val end = if (index >= segmentCount - 1) Long.MAX_VALUE else start + segmentUs
-        source.seek(start)
+        // The segment after the last one: its first group was read already, so go on from there without a jump.
+        val from = if (index == historyNext) history.indexOfLast { it.video && it.keyframe && it.timeUs <= start } else -1
+        val replay = if (from >= 0) history.subList(from, history.size).iterator() else null
+        if (replay == null) source.seek(start)
+        val all = ArrayList<Sample>()
         val pictures = ArrayList<Sample>()
         val heard = ArrayList<Sample>()
         val read = ArrayList<Sample>()
@@ -148,8 +159,9 @@ internal class VodSegmenter(
         var ended = false
         var lastTime = -1L
         while (true) {
-            val sample = source.read()
+            val sample = if (replay?.hasNext() == true) replay.next() else source.read()
             if (sample == null) { ended = true; break }
+            all += sample
             lastTime = maxOf(lastTime, sample.timeUs)
             if (sample.text >= 0) {
                 read += sample
@@ -180,6 +192,8 @@ internal class VodSegmenter(
         // The file ended for the reader well before the film does: the link dropped.
         val complete = !(ended && end != Long.MAX_VALUE && lastTime < durationUs - 2 * segmentUs)
         if (complete || texts[index] == null) texts[index] = read
+        history = all
+        historyNext = if (complete && !ended) index + 1 else -1
 
         val (decodeTimes, delay) = TsWriter.decodeTimes(pictures.map { ticks(it.timeUs) }, decodeDelay)
         decodeDelay = delay

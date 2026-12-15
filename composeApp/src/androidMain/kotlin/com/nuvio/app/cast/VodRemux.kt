@@ -36,7 +36,8 @@ internal class VodRemux private constructor(
     @Volatile private var released = false
     /** The last segments made, as a subtitle request makes the picture's segment of the same span too. */
     private val made = object : LinkedHashMap<Int, ByteArray>() {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, ByteArray>?) = size > 2
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, ByteArray>?) =
+            size > 2 && (size > 12 || values.sumOf { it.size } > MADE_BYTES)
     }
 
     /**
@@ -73,8 +74,10 @@ internal class VodRemux private constructor(
         // After a jump the device gives up on what it asked for before; those requests wait here, and are skipped.
         if (abandoned()) throw Abandoned()
         val started = System.currentTimeMillis()
-        val ts = segmenter.segment(index, abandoned)
-        val out = stereo.process("v$index", ts)
+        // Stops reading again once casting ended or the device gave up on it.
+        val ts = segmenter.segment(index) { released || abandoned() }
+        // A short segment under its own name: the sound converter keeps results by name.
+        val out = stereo.process(if (segmenter.lastComplete) "v$index" else "v$index-short-$started", ts)
         val took = System.currentTimeMillis() - started
         if (!segmenter.lastComplete) {
             // Not kept: asked again, it's read again, rather than staying short for the rest of the casting.
@@ -209,6 +212,8 @@ internal class VodRemux private constructor(
 
     companion object {
         private const val TAG = "NuvioCast"
+        /** Segments kept at most (besides the last two): the Shield asks for subtitles a few segments ahead. */
+        private const val MADE_BYTES = 40 * 1024 * 1024
 
         private fun isText(format: MediaFormat): Boolean =
             format.getString(MediaFormat.KEY_MIME).orEmpty().lowercase().let { it in SubtitleText.MIMES || it == TextReader.MEDIA3_CUES }
