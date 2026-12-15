@@ -146,7 +146,10 @@ internal class VodSegmenter(
         val end = if (index >= segmentCount - 1) Long.MAX_VALUE else start + segmentUs
         // The segment after the last one: its first group was read already, so go on from there without a jump.
         val from = if (index == historyNext) history.indexOfLast { it.video && it.keyframe && it.timeUs <= start } else -1
-        val replay = if (from >= 0) history.subList(from, history.size).iterator() else null
+        // Sound and subtitles of this segment can lie in the file just before its keyframe: those are taken along.
+        val replay = if (from >= 0) history.filterIndexed { i, s -> i >= from || (!s.video && s.timeUs >= history[from].timeUs) }.iterator() else null
+        // Should this read fail halfway, the next try doesn't go on from the wrong place.
+        historyNext = -1
         if (replay == null) source.seek(start)
         val all = ArrayList<Sample>()
         val pictures = ArrayList<Sample>()
