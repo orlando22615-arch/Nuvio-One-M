@@ -12,7 +12,8 @@ import java.nio.ByteBuffer
  * jump anywhere in it: each segment is read from that point on request.
  */
 internal class VodRemux private constructor(
-    private val extractor: MediaExtractor,
+    /** The film's reader: Android's own, or Media3's for an MKV with subtitles (read along over the same link). */
+    private val extractor: TextReader,
     private val segmenter: VodSegmenter,
     private val description: String,
     /** The sound tracks it can carry (track number, name), and the one it carries. */
@@ -25,7 +26,7 @@ internal class VodRemux private constructor(
     /**
      * Opens the file a second time, for subtitles read on their own (MP4: there its subtitle tracks lie apart from
      * the picture, and reading them along would make every segment jump all over the file). Null: they're read along
-     * with the picture (MKV, where they're in between it anyway).
+     * with the picture (MKV, where they're in between it anyway, and a second link may be refused by the provider).
      */
     private val openTextReader: (() -> TextReader)?,
 ) {
@@ -72,9 +73,15 @@ internal class VodRemux private constructor(
         // After a jump the device gives up on what it asked for before; those requests wait here, and are skipped.
         if (abandoned()) throw Abandoned()
         val started = System.currentTimeMillis()
-        val ts = segmenter.segment(index)
+        val ts = segmenter.segment(index, abandoned)
         val out = stereo.process("v$index", ts)
-        if (index < 3 || index % 50 == 0) Log.i(TAG, "VOD segment $index ($description): ${out.size / 1024} kB in ${System.currentTimeMillis() - started} ms")
+        val took = System.currentTimeMillis() - started
+        if (!segmenter.lastComplete) {
+            // Not kept: asked again, it's read again, rather than staying short for the rest of the casting.
+            Log.w(TAG, "VOD segment $index ($description) cut short: the link kept dropping (${out.size / 1024} kB in $took ms)")
+            return out
+        }
+        if (index < 3 || index % 50 == 0 || took > 5_000) Log.i(TAG, "VOD segment $index ($description): ${out.size / 1024} kB in $took ms")
         made[index] = out
         return out
     }
@@ -101,10 +108,14 @@ internal class VodRemux private constructor(
         }
         return synchronized(this) {
             // Read along with the picture: make that segment when it isn't made yet.
-            val samples = segmenter.textsOf(index) ?: run { segment(index); segmenter.textsOf(index).orEmpty() }
+            val samples = segmenter.textsOf(index) ?: run { segment(index, abandoned); segmenter.textsOf(index).orEmpty() }
             // The line that ends a segment's last one can be in the next segment: use what was read there too.
             val after = segmenter.textsOf(index + 1).orEmpty()
-            segmenter.vttSegment(index, track, t.mime, samples + after)
+            val vtt = segmenter.vttSegment(index, track, t.mime, samples + after, ::decodeText)
+            if (index < 3 || index % 50 == 0) {
+                Log.i(TAG, "VOD subtitles track $track segment $index (read along): ${samples.count { it.text == track }} samples, ${Regex(" --> ").findAll(vtt).count()} lines")
+            }
+            vtt
         }
     }
 
@@ -150,9 +161,14 @@ internal class VodRemux private constructor(
         val buffer = ByteBuffer.allocateDirect(64 * 1024)
         val out = ArrayList<VodSegmenter.Sample>()
         var untilUs = maxOf(toUs, fromUs + 60_000_000L) // no later line: the end of the film, or the link failed, so look again in a minute
+        var dropped = false
         while (true) {
             val time = reader.sampleTime
-            if (time < 0 || reader.sampleTrack < 0) break
+            if (time < 0 || reader.sampleTrack < 0) {
+                // The end, well before the film's: the link dropped. Not kept, and read again over a new link.
+                dropped = toUs < durationUs - 2 * segmentUs
+                break
+            }
             buffer.clear()
             val size = reader.read(buffer)
             if (size > 0) {
@@ -164,25 +180,38 @@ internal class VodRemux private constructor(
             reader.advance()
             if (time >= toUs) { untilUs = time; break }
         }
-        val took = System.currentTimeMillis() - started
-        lastTexts = TextSpan(track, fromUs, untilUs, out)
+        if (dropped) {
+            Log.w(TAG, "VOD subtitles track $track: the link dropped after ${System.currentTimeMillis() - started} ms")
+            runCatching { reader.release() }
+            textReader = null
+            textSelected = -1
+            lastTexts = null
+        } else {
+            lastTexts = TextSpan(track, fromUs, untilUs, out)
+        }
         out
     }
 
+    /** Ends it without waiting: a segment being read (up to half a minute on a slow link) is left to finish first. */
     fun release() {
         released = true
-        synchronized(this) {
-            runCatching { extractor.release() }
-            stereo.release()
-        }
-        synchronized(textLock) {
-            runCatching { textReader?.release() }
-            textReader = null
-        }
+        Thread({
+            synchronized(this) {
+                runCatching { extractor.release() }
+                stereo.release()
+            }
+            synchronized(textLock) {
+                runCatching { textReader?.release() }
+                textReader = null
+            }
+        }, "NuvioCastRelease").start()
     }
 
     companion object {
         private const val TAG = "NuvioCast"
+
+        private fun isText(format: MediaFormat): Boolean =
+            format.getString(MediaFormat.KEY_MIME).orEmpty().lowercase().let { it in SubtitleText.MIMES || it == TextReader.MEDIA3_CUES }
 
         /** A language as HLS wants it (two letters where there are, such as "nl"), or null. */
         private fun hlsLanguage(language: String?): String? {
@@ -222,9 +251,16 @@ internal class VodRemux private constructor(
             /** A track picked on the cast screen, which wins over the above. */
             forcedTrack: Int? = null,
         ): VodRemux? {
-            val extractor = MediaExtractor()
+            var opened: TextReader? = null
             return runCatching {
-                extractor.setDataSource(url, headers)
+                // An MKV with subtitles is read whole with Media3's reader: Android's doesn't list them, and reading
+                // them over a second link fails with providers that allow few links at once (and slows the picture).
+                val media3 = if (containerMime == "video/x-matroska") runCatching { TextReader.media3(url, headers) }
+                    .onFailure { Log.w(TAG, "Couldn't open the MKV with Media3's reader: ${it::class.simpleName}") }.getOrNull() else null
+                val alongside = media3 != null && (0 until media3.trackCount).any { isText(media3.format(it)) }
+                if (media3 != null && !alongside) media3.release()
+                val extractor = if (alongside) media3!! else TextReader.platform(url, headers)
+                opened = extractor
                 var video = -1
                 var videoType = 0
                 var durationUs = 0L
@@ -233,7 +269,7 @@ internal class VodRemux private constructor(
                 val allAudio = ArrayList<Int>()
                 val texts = ArrayList<Triple<Int, String, String?>>()
                 for (i in 0 until extractor.trackCount) {
-                    val format = extractor.getTrackFormat(i)
+                    val format = extractor.format(i)
                     val mime = format.getString(MediaFormat.KEY_MIME).orEmpty().lowercase()
                     if (format.containsKey(MediaFormat.KEY_DURATION)) durationUs = maxOf(durationUs, format.getLong(MediaFormat.KEY_DURATION))
                     when {
@@ -252,9 +288,9 @@ internal class VodRemux private constructor(
                             allAudio += i
                             if (type != 0) audios += Audio(i, type, channels, format, language)
                         }
-                        mime in SubtitleText.MIMES -> {
+                        isText(format) -> {
                             val language = format.getString(MediaFormat.KEY_LANGUAGE)?.takeIf { it.isNotBlank() && it != "und" }
-                            Log.i(TAG, "VOD subtitle track $i: $mime, language=$language")
+                            Log.i(TAG, "VOD subtitle track $i${if (alongside) " (MKV, read along)" else ""}: $mime, language=$language")
                             texts += Triple(i, mime, language)
                         }
                         !mime.startsWith("video/") -> Log.i(TAG, "VOD other track $i: $mime, language=${format.getString(MediaFormat.KEY_LANGUAGE)}")
@@ -278,7 +314,7 @@ internal class VodRemux private constructor(
                     extractor.release()
                     return null
                 }
-                val videoFormat = extractor.getTrackFormat(video)
+                val videoFormat = extractor.format(video)
                 val config = listOf("csd-0", "csd-1", "csd-2").mapNotNull { key ->
                     videoFormat.getByteBuffer(key)?.let { buffer ->
                         val bytes = ByteArray(buffer.remaining())
@@ -290,37 +326,23 @@ internal class VodRemux private constructor(
                     ByteArray(buffer.remaining()).also { buffer.duplicate().get(it) }
                 } else null
                 if (audio.type == TsWriter.AAC && aacConfig == null) error("AAC track without its config")
-                extractor.selectTrack(video)
-                extractor.selectTrack(audio.track)
-                // Subtitles are read on their own, only when the device asks for them: reading them along would make
-                // every picture segment jump through the file for each subtitle track.
-                // MKV: Android's reader doesn't list subtitle tracks, so they're found (and later read) with Media3's.
-                var mkvTexts: TextReader? = null
-                if (containerMime == "video/x-matroska") {
-                    mkvTexts = runCatching { TextReader.media3(url, headers) }
-                        .onFailure { Log.w(TAG, "Couldn't look for the MKV's subtitles: ${it::class.simpleName}") }.getOrNull()
-                    mkvTexts?.let { reader ->
-                        for (i in 0 until reader.trackCount) {
-                            val format = reader.format(i)
-                            val mime = format.getString(MediaFormat.KEY_MIME).orEmpty().lowercase()
-                            if (mime !in SubtitleText.MIMES && mime != TextReader.MEDIA3_CUES) continue
-                            val language = format.getString(MediaFormat.KEY_LANGUAGE)?.takeIf { it.isNotBlank() && it != "und" }
-                            Log.i(TAG, "VOD subtitle track $i (MKV): $mime, language=$language")
-                            texts += Triple(i, mime, language)
-                        }
-                    }
-                }
-                val textIds = emptySet<Int>()
+                extractor.select(video)
+                extractor.select(audio.track)
+                // MP4: subtitles are read on their own, only when the device asks for them; reading them along would
+                // make every picture segment jump through the file for each subtitle track. MKV: they lie in between
+                // the picture anyway, so they're read along.
+                val textIds = if (alongside) texts.map { it.first }.toSet() else emptySet()
+                textIds.forEach { extractor.select(it) }
                 val videoTrack = video
                 val buffer = ByteBuffer.allocateDirect(16 * 1024 * 1024)
                 val source = object : VodSegmenter.Source {
-                    override fun seek(timeUs: Long) = extractor.seekTo(timeUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    override fun seek(timeUs: Long) = extractor.seekTo(timeUs)
                     override fun read(): VodSegmenter.Sample? {
                         while (true) {
-                            val track = extractor.sampleTrackIndex
+                            val track = extractor.sampleTrack
                             if (track < 0) return null
                             buffer.clear()
-                            val size = extractor.readSampleData(buffer, 0)
+                            val size = extractor.read(buffer)
                             val time = extractor.sampleTime
                             val key = (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
                             extractor.advance()
@@ -334,7 +356,8 @@ internal class VodRemux private constructor(
                 }
                 val description = "${if (videoType == TsWriter.HEVC) "HEVC" else "H.264"} + " +
                     "${when (audio.type) { TsWriter.AAC -> "AAC"; TsWriter.AC3 -> "AC-3"; else -> "E-AC-3" }} ${audio.channels}ch"
-                Log.i(TAG, "VOD remux for the Cast device: $description (track ${audio.track}, ${audio.language}), ${durationUs / 1_000_000} s")
+                Log.i(TAG, "VOD remux for the Cast device: $description (track ${audio.track}, ${audio.language}), ${durationUs / 1_000_000} s, " +
+                    "read with ${if (alongside) "Media3's reader, subtitles along" else "Android's reader"}")
                 val choices = audios.map { a ->
                     val name = a.language?.let { java.util.Locale(it).displayLanguage.ifBlank { it } } ?: "Track ${allAudio.indexOf(a.track) + 1}"
                     val codec = when (a.type) { TsWriter.AAC -> "AAC"; TsWriter.AC3 -> "Dolby"; else -> "Dolby+" }
@@ -351,18 +374,14 @@ internal class VodRemux private constructor(
                 val codec = TsWriter.hlsCodec(videoType, config)
                 if (textTracks.isNotEmpty()) Log.i(TAG, "VOD subtitles for the Cast device: ${textTracks.map { it.name }}, codec=$codec")
                 VodRemux(
-                    extractor, VodSegmenter(source, durationUs, videoType, audio.type, config, aacConfig), description, choices, audio.track,
-                    textTracks, codec,
-                    when {
-                        textTracks.isEmpty() -> { mkvTexts?.release(); null }
-                        // The MKV's reader is already open: use it first, then a new one if that's been released.
-                        mkvTexts != null -> { var first: TextReader? = mkvTexts; { first?.also { first = null } ?: TextReader.media3(url, headers) } }
-                        else -> { { TextReader.platform(url, headers) } }
-                    },
+                    extractor,
+                    VodSegmenter(source, durationUs, videoType, audio.type, config, aacConfig, log = { Log.w(TAG, "VOD $it") }),
+                    description, choices, audio.track, textTracks, codec,
+                    if (textTracks.isEmpty() || alongside) null else { { TextReader.platform(url, headers) } },
                 )
             }.getOrElse {
                 Log.w(TAG, "Couldn't open the file for the Cast device; sending it as it is", it)
-                runCatching { extractor.release() }
+                runCatching { opened?.release() }
                 null
             }
         }

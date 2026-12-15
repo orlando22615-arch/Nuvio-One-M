@@ -20,6 +20,9 @@ internal class VodSegmenter(
     /** AAC's AudioSpecificConfig, to give each AAC frame its ADTS header; null for Dolby. */
     private val aacConfig: ByteArray?,
     val segmentUs: Long = 4_000_000L,
+    /** Waits before reading again after the link dropped (a test passes a no-op). */
+    private val pause: (Long) -> Unit = { Thread.sleep(it) },
+    private val log: (String) -> Unit = {},
 ) {
     /** A sample of the picture, the sound, or (with [text] its track number) a subtitle track. */
     class Sample(val video: Boolean, val timeUs: Long, val keyframe: Boolean, val data: ByteArray, val text: Int = -1)
@@ -35,7 +38,13 @@ internal class VodSegmenter(
         const val OFFSET = 90_000L // one second, so decode times never go below zero
         const val READ_AHEAD_US = 30_000_000L
         const val MAX_LINE_US = 7_000_000L
+        const val RETRIES = 3
+        const val RETRY_WAIT_MS = 1_500L
     }
+
+    /** Whether the last segment made was read whole (false: the link kept dropping, and it was cut short). */
+    @Volatile var lastComplete = true
+        private set
 
     private val writer = TsWriter(videoStreamType, audioStreamType)
     private var decodeDelay = 9_000L
@@ -107,7 +116,25 @@ internal class VodSegmenter(
 
     private fun ticks(us: Long) = us * 9 / 100 + OFFSET
 
-    fun segment(index: Int): ByteArray {
+    /**
+     * Segment [index]. A read that ends well before the film does means the link dropped (a provider that allows few
+     * connections at once refuses one now and then): it's read again a few times, after a pause, unless [giveUp].
+     */
+    fun segment(index: Int, giveUp: () -> Boolean = { false }): ByteArray {
+        var attempt = 0
+        while (true) {
+            val (bytes, complete) = make(index)
+            if (complete || attempt >= RETRIES || giveUp()) {
+                lastComplete = complete
+                return bytes
+            }
+            attempt++
+            log("Segment $index cut short (the link dropped); reading it again, try $attempt")
+            pause(RETRY_WAIT_MS * attempt)
+        }
+    }
+
+    private fun make(index: Int): Pair<ByteArray, Boolean> {
         val start = index * segmentUs
         val end = if (index >= segmentCount - 1) Long.MAX_VALUE else start + segmentUs
         source.seek(start)
@@ -118,8 +145,12 @@ internal class VodSegmenter(
         var firstKey = -1L // first keyframe in [start, end): where this segment's sound starts
         var nextKey = -1L // first keyframe at or after end: where the next segment's sound starts
         var videoDone = false
+        var ended = false
+        var lastTime = -1L
         while (true) {
-            val sample = source.read() ?: break
+            val sample = source.read()
+            if (sample == null) { ended = true; break }
+            lastTime = maxOf(lastTime, sample.timeUs)
             if (sample.text >= 0) {
                 read += sample
                 continue
@@ -146,7 +177,9 @@ internal class VodSegmenter(
         val soundStart = if (index == 0) Long.MIN_VALUE else soundBoundary(start, firstKey)
         val soundEnd = if (end == Long.MAX_VALUE) Long.MAX_VALUE else soundBoundary(end, nextKey)
         val sounds = heard.filter { it.timeUs >= soundStart && it.timeUs < soundEnd }
-        texts[index] = read
+        // The file ended for the reader well before the film does: the link dropped.
+        val complete = !(ended && end != Long.MAX_VALUE && lastTime < durationUs - 2 * segmentUs)
+        if (complete || texts[index] == null) texts[index] = read
 
         val (decodeTimes, delay) = TsWriter.decodeTimes(pictures.map { ticks(it.timeUs) }, decodeDelay)
         decodeDelay = delay
@@ -168,6 +201,6 @@ internal class VodSegmenter(
                 a++
             }
         }
-        return out.toByteArray()
+        return out.toByteArray() to complete
     }
 }

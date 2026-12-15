@@ -11,9 +11,9 @@ import androidx.media3.extractor.DefaultExtractorsFactory
 import java.nio.ByteBuffer
 
 /**
- * Reads a film's subtitle samples on their own, apart from the picture. Android's own MediaExtractor does this for
- * MP4 (3GPP text), but it never lists an MKV file's subtitle tracks; Media3's extractor (the one the phone's player
- * uses) does, so MKV goes through that.
+ * Reads a film's samples. Android's own MediaExtractor reads MP4, and a film's subtitles on their own (3GPP text), but
+ * it never lists an MKV file's subtitle tracks; Media3's extractor (the one the phone's player uses) does, so an MKV
+ * with subtitles is read whole with that: picture, sound and subtitles over one link.
  */
 internal interface TextReader {
     val trackCount: Int
@@ -24,6 +24,8 @@ internal interface TextReader {
     /** The time of the next sample in µs, or a negative number at the end. */
     val sampleTime: Long
     val sampleTrack: Int
+    /** The next sample's flags (MediaExtractor.SAMPLE_FLAG_SYNC for a keyframe). */
+    val sampleFlags: Int
     fun read(buffer: ByteBuffer): Int
     fun advance()
     fun release()
@@ -40,6 +42,7 @@ internal interface TextReader {
                 override fun seekTo(timeUs: Long) = extractor.seekTo(timeUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                 override val sampleTime get() = extractor.sampleTime
                 override val sampleTrack get() = extractor.sampleTrackIndex
+                override val sampleFlags get() = extractor.sampleFlags
                 override fun read(buffer: ByteBuffer) = extractor.readSampleData(buffer, 0)
                 override fun advance() { extractor.advance() }
                 override fun release() = extractor.release()
@@ -64,6 +67,7 @@ internal interface TextReader {
                 override fun seekTo(timeUs: Long) = extractor.seekTo(timeUs, MediaExtractorCompat.SEEK_TO_PREVIOUS_SYNC)
                 override val sampleTime get() = extractor.sampleTime
                 override val sampleTrack get() = extractor.sampleTrackIndex
+                override val sampleFlags get() = extractor.sampleFlags
                 override fun read(buffer: ByteBuffer) = extractor.readSampleData(buffer, 0)
                 override fun advance() { extractor.advance() }
                 override fun release() = extractor.release()
