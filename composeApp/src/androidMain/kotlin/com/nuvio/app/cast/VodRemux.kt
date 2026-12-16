@@ -216,6 +216,33 @@ internal class VodRemux private constructor(
         /** Segments kept at most (besides the last two): the Shield asks for subtitles a few segments ahead. */
         private const val MADE_BYTES = 40 * 1024 * 1024
 
+        /** Reads [length] bytes of [url] from [offset] (fewer at the end), each over a link of its own, closed after. */
+        private fun rangeReader(url: String, headers: Map<String, String>): (Long, Int) -> ByteArray = { offset, length ->
+            val connection = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            try {
+                connection.connectTimeout = 8_000
+                connection.readTimeout = 8_000
+                connection.instanceFollowRedirects = true
+                headers.forEach { (key, value) -> connection.setRequestProperty(key, value) }
+                connection.setRequestProperty("Range", "bytes=$offset-${offset + length - 1}")
+                val code = connection.responseCode
+                // A server that ignores ranges sends the whole file: fine for its start only.
+                if (code != 206 && !(code == 200 && offset == 0L)) throw java.io.IOException("HTTP $code")
+                connection.inputStream.use { input ->
+                    val buffer = ByteArray(length)
+                    var read = 0
+                    while (read < length) {
+                        val n = input.read(buffer, read, length - read)
+                        if (n < 0) break
+                        read += n
+                    }
+                    buffer.copyOf(read)
+                }
+            } finally {
+                connection.disconnect()
+            }
+        }
+
         private fun isText(format: MediaFormat): Boolean =
             format.getString(MediaFormat.KEY_MIME).orEmpty().lowercase().let { it in SubtitleText.MIMES || it == TextReader.MEDIA3_CUES }
 
@@ -262,6 +289,10 @@ internal class VodRemux private constructor(
                 // An MKV is read whole with Media3's reader: it lists the subtitles (Android's doesn't), which are then
                 // read along over the same link (a second link fails with providers that allow few at once), and the
                 // keyframes from the file's cues, so segments can start on them.
+                // The picture's keyframes from the MKV's own cues, read first (a few small requests, one at a time,
+                // before the reader holds its link): Media3's list mixes in the subtitles' cue points.
+                val videoCues = if (containerMime == "video/x-matroska") runCatching { MkvCues.videoKeyframesUs(rangeReader(url, headers)) }
+                    .onFailure { Log.w(TAG, "Couldn't read the MKV's cues: ${it::class.simpleName}") }.getOrNull() else null
                 val media3 = if (containerMime == "video/x-matroska") runCatching { TextReader.media3(url, headers) }
                     .onFailure { Log.w(TAG, "Couldn't open the MKV with Media3's reader: ${it::class.simpleName}") }.getOrNull() else null
                 val alongside = media3 != null
@@ -378,11 +409,12 @@ internal class VodRemux private constructor(
                     VodRemux.TextTrack(track, mime, language, if (same > 0) "$base (${same + 1})" else base)
                 }
                 val codec = TsWriter.hlsCodec(videoType, config)
-                val keyframes = extractor.keyframeTimesUs
+                val keyframes = videoCues ?: extractor.keyframeTimesUs
                 val segmenter = VodSegmenter(source, durationUs, videoType, audio.type, config, aacConfig, log = { Log.w(TAG, "VOD $it") }, keyframesUs = keyframes)
                 Log.i(TAG, "VOD segments: ${segmenter.segmentCount}, " + if (segmenter.onKeyframes) {
                     val gaps = keyframes!!.sorted().zipWithNext { a, b -> b - a }
-                    "on the film's keyframes (${keyframes.size} listed, up to ${(gaps.maxOrNull() ?: 0) / 1000} ms apart)"
+                    "on the film's keyframes (${keyframes.size} listed ${if (videoCues != null) "for the picture" else "by Media3, all tracks"}, " +
+                        "up to ${(gaps.maxOrNull() ?: 0) / 1000} ms apart)"
                 } else "every ${segmenter.segmentUs / 1000} ms (no keyframe list${keyframes?.let { ", ${it.size} listed" } ?: ""})")
                 if (textTracks.isNotEmpty()) Log.i(TAG, "VOD subtitles for the Cast device: ${textTracks.map { it.name }}, codec=$codec")
                 VodRemux(
